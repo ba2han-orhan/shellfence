@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shellfence"
+version = "0.1.0"
+description = "Pre-execution security gate and adversarial bypass benchmark for AI coding agents."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "Batuhan Orhan" }]
+keywords = ["security", "ai-agents", "cli", "hooks", "sandbox", "benchmark", "pii", "secrets"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Security",
+]
+
+[project.scripts]
+shellfence = "shellfence.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
