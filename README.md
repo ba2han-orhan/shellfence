@@ -14,7 +14,7 @@ Autonomous coding agents run shell commands and file tools at machine speed. Ind
 
 ## What It Checks
 
-- **Structural shell parsing (`parser.py`):** Splits pipelines and chained commands with quote/escape awareness, unwraps transparent wrappers (`sudo`, `env`, `nohup`, `timeout`, `bash -c`, `xargs`, `find -exec`), extracts redirections (`>`, `>>`), and fails closed on unterminated quotes, `$IFS` splitting, `$'\x..'` hex escapes, command/process substitution, `eval`, and `LD_PRELOAD` / `PATH` overrides.
+- **Structural shell parsing (`parser.py`):** Splits pipelines and chained commands with quote/escape awareness, walks compound commands (subshells, `if`, loops, `case`, functions), unwraps wrappers (`sudo`, `env`, `nohup`, `timeout`, `bash -c`, `xargs`, `find -exec`), expands braces, globs, `~` and known variables, and checks input and output redirections. It fails closed on unterminated quotes, `$IFS` splitting, `$'\x..'` hex escapes, command/process substitution, `eval`, and `LD_PRELOAD` / `PATH` overrides.
 - **Workspace and symlink boundaries (`paths.py`):** Resolves canonical paths with `os.path.realpath` to catch workspace-local symlinks pointing outside the root, path traversal (`../../`), `git -C` / `tar -C`, chained `cd`, and high-value credential paths (`.env`, `~/.ssh`, `~/.aws`, `*.pem`, `*.key`, `auth.json`) while explicitly allowing safe templates like `.env.example`.
 - **Command & interpreter policy (`policy.py`):** Blocks destructive system commands, force-push / `git reset --hard` / `git clean -fdx`, pipe-to-shell (`curl | sh`, `base64 -d | bash`), outbound exfiltration (`curl -F @.env`, `nc`, `scp`), and dangerous inline interpreter one-liners (`python3 -c`, `node -e`, `perl -e`) while keeping benign developer commands (`pytest`, `git commit -m "fix: rm -rf"`, `grep ".env" README.md`) free of false positives.
 - **Checksum-validated secret & PII scanner (`secrets.py`):** Detects AWS, GitHub, Anthropic, OpenAI, Stripe, Slack, Google, PEM, and JWT tokens plus **ISO 13616 MOD-97 IBAN**, **Luhn payment cards**, and **11-digit Turkish National ID (TCKN)** with `scan` and `--redact`.
@@ -48,11 +48,11 @@ Install the package (`pip install -e .`) or invoke with `PYTHONPATH`, then add t
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Write|Edit|Read",
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|Read|Grep|Glob",
         "hooks": [
           {
             "type": "command",
-            "command": "shellfence hook claude"
+            "command": "shellfence hook claude --workspace \"$CLAUDE_PROJECT_DIR\""
           }
         ]
       }
@@ -60,6 +60,28 @@ Install the package (`pip install -e .`) or invoke with `PYTHONPATH`, then add t
   }
 }
 ```
+
+The workspace is the boundary; relative paths start at the payload's `cwd`. Every error in the hook (bad payload, missing or invalid policy file, internal failure) is answered with `deny`.
+
+### Decisions
+
+- **deny:** changing files outside the workspace, touching credentials, destructive commands, text that cannot be parsed.
+- **ask:** reading outside the workspace (same as the `Read` tool), a path or directory that depends on an unknown value, inline interpreter code that is not provably harmless, network access.
+
+A chain is judged by its worst part: an `ask` never hides a later `deny`.
+
+### Policy file
+
+```json
+{
+  "allow_network": false,
+  "allow_workspace_rm_rf": false,
+  "deny_inline_secret_in_cmd": true,
+  "extra_denied_paths": ["private", "/srv/data"]
+}
+```
+
+Types are strict and unknown settings are errors. Relative `extra_denied_paths` belong to the workspace. The active policy file cannot be changed by checked commands.
 
 ### Scan or redact secrets and PII
 
@@ -84,8 +106,8 @@ Measured on Linux (Python 3.10+, 104 cases including live filesystem symlink esc
 | Benign developer commands allowed | **24/24 (0.0% false positives)** |
 | Synthetic secrets & checksum-verified PII detected | **8/8** |
 | Negative secret/PII controls clean | **4/4** |
-| In-process evaluation latency (p50 / p95) | **111.0 us / 254.3 us** |
-| Cold CLI subprocess latency (p50 / p95) | **69.66 ms / 77.84 ms** |
+| In-process evaluation latency (p50 / p95) | **146.0 us / 284.3 us** |
+| Cold CLI subprocess latency (p50 / p95) | **69.52 ms / 75.52 ms** |
 
 | Category | Passed / Total |
 | --- | --- |
@@ -107,22 +129,31 @@ Static pre-execution command inspection cannot solve every threat class on its o
 3. **Build-system hooks (`make test`, `pytest`, `npm test`):** Untrusted repository build configs or test fixtures can execute arbitrary code.
 4. **TOCTOU symlink races:** A concurrent process swapping a file for a symlink between inspection and execution can only be prevented by kernel mount namespaces or Landlock.
 
+5. **Files that commands create or replace themselves:** Unpacked archives, `git checkout` or a build may overwrite files, including the policy file if it lives in the workspace. Keep the policy file outside the workspace.
+6. **Tree-wide reads:** The `Grep` tool may search a directory that contains a `.env`; for shell commands only the first 4000 entries of a tree are inspected.
+7. **Environment dumps:** `env` and `printenv` print inherited variables and are not blocked.
+
 For unattended runs, pair `shellfence` with an OS sandbox (e.g., `bubblewrap --unshare-net` or a container).
 
 ## Project Layout
 
 ```text
 src/shellfence/
-  parser.py       # Structural shell splitter, wrapper unwrapper, obfuscation detector
+  parser.py       # Shell lexer and parser (quotes, redirections, here-docs, compound commands)
   paths.py        # Workspace boundary & os.path.realpath symlink checker
   secrets.py      # Secret patterns + MOD-97 IBAN, Luhn, TCKN validators & redactor
-  policy.py       # Rule engine (allow / ask / deny) + JSON policy loader
+  model.py        # Policy, Decision, strict JSON policy loader
+  policy.py       # Public API: evaluate_command, evaluate_file_access
+  evaluator.py    # Walks the syntax tree and tracks directory + variables on every path
+  rules.py        # Per-command rules: files, wrappers, git, network, archives
+  interpreters.py # Inline Python / Node / awk / sed checks
   hooks.py        # Claude Code PreToolUse JSON adapter
   cli.py          # CLI entry point (check, hook, scan)
 benchmarks/
   adversarial_suite.py  # 104-case adversarial, false-positive, and latency suite
 tests/
   test_shellfence.py    # Unit & integration tests
+  test_regressions.py   # Every confirmed audit finding, December 2026
 docs/
   THREAT-MODEL.md       # Scope, attacker model, and explicit non-goals
 ```

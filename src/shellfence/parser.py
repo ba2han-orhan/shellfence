@@ -1,416 +1,806 @@
-"""Structural shell command parser with wrapper unwrapping and obfuscation detection."""
+"""Shell lexer and recursive-descent parser producing a small syntax tree.
+
+The parser understands the constructs that decide *which* commands run and *which* words they
+receive: quoting, line continuations, comments, redirections, here-documents, brace expansion,
+parameter expansion, pipelines, lists, and compound commands. Anything it does not understand
+raises ``ShellSyntaxError`` so that callers can fail closed.
+"""
 
 from __future__ import annotations
 
 import re
-import shlex
 from dataclasses import dataclass, field
+from typing import Any, Union
 
-# Fixed-length, ReDoS-safe patterns for shell obfuscation signals.
-_ANSI_HEX_RE = re.compile(r"\$'[^']*(?:\\x[0-9a-fA-F]{2}|\\[0-7]{3}|\\u[0-9a-fA-F]{4})[^']*'")
-_IFS_RE = re.compile(r"(?:\$\{IFS\}|\$IFS\b)")
-_PROC_SUB_RE = re.compile(r"[<>]\(")
-_DANGEROUS_ENV_KEYS = frozenset(
-    {
-        "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
-        "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-        "BASH_ENV",
-        "ENV",
-        "PROMPT_COMMAND",
-        "PYTHONPATH",
-        "NODE_OPTIONS",
-        "PERL5OPT",
-        "RUBYOPT",
-        "GIT_SSH_COMMAND",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_EXEC_PATH",
-    }
-)
-_SHELL_EXECUTABLES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash", "fish"})
-_SIMPLE_WRAPPERS = frozenset({"sudo", "command", "builtin", "nohup", "nice", "time", "exec"})
-_MAX_UNWRAP_DEPTH = 4
+# Private-use characters mark the parts of an expanded word that are not plain text.
+UNKNOWN = "\ue000"  # value cannot be determined statically
+G_STAR, G_QUEST, G_BRACKET = "\ue001", "\ue002", "\ue003"  # active (unquoted) glob characters
+_ACTIVATE = str.maketrans({"*": G_STAR, "?": G_QUEST, "[": G_BRACKET})
+_DEACTIVATE = str.maketrans({G_STAR: "*", G_QUEST: "?", G_BRACKET: "["})
+
+MAX_COMMAND_LENGTH = 100_000
+_MAX_BRACE_WORDS = 256
+_MAX_NESTING = 40
+
+_ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?)=")
+_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_META = frozenset(" \t\n|&;()<>")
+
+
+class ShellSyntaxError(ValueError):
+    """The command could not be parsed; callers must fail closed."""
+
+
+class ObfuscationError(ShellSyntaxError):
+    """A construct whose result cannot be inspected before execution."""
 
 
 @dataclass(frozen=True)
-class Redirection:
-    operator: str
-    target: str
+class Var:
+    name: str
+    op: str  # "" for plain, ":-" for default-like, ":+" for alternate, "?" for anything else
+    alt: tuple[Any, ...]
+    quoted: bool
+
+
+Atom = Union[tuple[str, bool], Var]  # (character, quoted) or a parameter expansion
 
 
 @dataclass
-class ParsedSegment:
-    raw: str
-    tokens: list[str]
-    executable: str
-    args: list[str]
-    env_assignments: dict[str, str] = field(default_factory=dict)
-    redirections: list[Redirection] = field(default_factory=list)
-    pipe_from_prev: bool = False
-    pipe_to_next: bool = False
-    nested_commands: list[str] = field(default_factory=list)
-    parse_error: str | None = None
+class Word:
+    alternatives: list[list[Atom]]  # one entry per brace-expansion result
+    literal: str | None  # text when the word is fully unquoted and static, else None
+    assign: tuple[str, bool, bool, list[Atom]] | None = None  # name, append, subscripted, value
 
 
 @dataclass
-class ParseResult:
-    raw: str
-    segments: list[ParsedSegment]
-    obfuscation_flags: list[str] = field(default_factory=list)
-    parse_error: str | None = None
+class Redir:
+    op: str
+    target: Word
+    here_text: list[Atom] | None = None
 
 
-def _detect_unquoted_substitutions(command: str) -> list[str]:
-    """Detect command/process substitutions and IFS tricks outside single quotes."""
-    flags: list[str] = []
-    in_single = False
-    in_double = False
-    escaped = False
-    i = 0
-    n = len(command)
-
-    while i < n:
-        ch = command[i]
-        if escaped:
-            escaped = False
-            i += 1
-            continue
-        if ch == "\\" and not in_single:
-            escaped = True
-            i += 1
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            i += 1
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            i += 1
-            continue
-
-        if not in_single:
-            if ch == "`":
-                flags.append("backtick_substitution")
-            elif ch == "$" and i + 1 < n and command[i + 1] == "(":
-                flags.append("command_substitution")
-            elif not in_double and ch in ("<", ">") and i + 1 < n and command[i + 1] == "(":
-                flags.append("process_substitution")
-        i += 1
-
-    if _ANSI_HEX_RE.search(command):
-        flags.append("ansi_c_escape")
-    if not _is_only_inside_single_quotes(command, _IFS_RE):
-        flags.append("ifs_manipulation")
-
-    # Preserve order while deduplicating.
-    return list(dict.fromkeys(flags))
+@dataclass
+class Node:
+    kind: str
+    parts: list[Any] = field(default_factory=list)
+    redirs: list[Redir] = field(default_factory=list)
+    name: str = ""
 
 
-def _is_only_inside_single_quotes(text: str, pattern: re.Pattern[str]) -> bool:
-    """Return True if pattern has no matches outside single-quoted spans."""
-    unquoted_parts: list[str] = []
-    in_single = False
-    escaped = False
-    for ch in text:
-        if escaped:
-            if not in_single:
-                unquoted_parts.append(ch)
-            escaped = False
-            continue
-        if ch == "\\" and not in_single:
-            escaped = True
-            continue
-        if ch == "'":
-            in_single = not in_single
-            continue
-        if not in_single:
-            unquoted_parts.append(ch)
-    return pattern.search("".join(unquoted_parts)) is None
+def activate_globs(text: str) -> str:
+    return text.translate(_ACTIVATE)
 
 
-def split_pipeline_segments(command: str) -> tuple[list[tuple[str, bool, bool]], str | None]:
-    """Split shell command into (segment_text, pipe_from_prev, pipe_to_next) tuples."""
-    raw_chunks: list[tuple[str, str]] = []
-    buf: list[str] = []
-    in_single = False
-    in_double = False
-    escaped = False
-    i = 0
-    n = len(command)
+def plain(text: str) -> str:
+    """Turn active glob markers back into ordinary characters."""
+    return text.translate(_DEACTIVATE)
 
-    while i < n:
-        ch = command[i]
-        if escaped:
-            buf.append(ch)
-            escaped = False
-            i += 1
-            continue
-        if ch == "\\" and not in_single:
-            buf.append(ch)
-            escaped = True
-            i += 1
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            buf.append(ch)
-            i += 1
-            continue
 
-        if not in_single and not in_double:
-            two = command[i : i + 2]
-            if two in ("&&", "||", "|&"):
-                raw_chunks.append(("".join(buf).strip(), two))
-                buf = []
-                i += 2
+def has_glob(text: str) -> bool:
+    return G_STAR in text or G_QUEST in text or G_BRACKET in text
+
+
+# --------------------------------------------------------------------------- lexer
+
+
+_ANSI_SIMPLE = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "v": "\v"}
+
+
+class _Lexer:
+    def __init__(self, text: str, depth: int = 0) -> None:
+        if depth > _MAX_NESTING:
+            raise ShellSyntaxError("nesting_too_deep")
+        self.s = text
+        self.n = len(text)
+        self.i = 0
+        self.depth = depth
+        self.pending: list[tuple[Redir, str, bool, bool]] = []
+
+    # -- expansions
+
+    def _ansi(self) -> list[Atom]:
+        """Decode $'...' starting just after the opening quote."""
+        out: list[Atom] = []
+        s = self.s
+        while True:
+            if self.i >= self.n:
+                raise ShellSyntaxError("unterminated_quote_or_escape")
+            ch = s[self.i]
+            self.i += 1
+            if ch == "'":
+                return out
+            if ch != "\\":
+                out.append((ch, True))
                 continue
-            if ch in (";", "|", "&", "\n"):
-                # Keep redirection forms like 2>&1 or >&2 intact.
-                if ch == "&" and buf and buf[-1] == ">":
-                    buf.append(ch)
-                    i += 1
-                    continue
-                if ch == "&" and i + 1 < n and command[i + 1] == ">":
-                    buf.append(ch)
-                    i += 1
-                    continue
-                raw_chunks.append(("".join(buf).strip(), ch))
-                buf = []
-                i += 1
+            if self.i >= self.n:
+                raise ShellSyntaxError("unterminated_quote_or_escape")
+            e = s[self.i]
+            self.i += 1
+            if e in _ANSI_SIMPLE:
+                out.append((_ANSI_SIMPLE[e], True))
                 continue
-        buf.append(ch)
-        i += 1
+            m = None
+            if e == "x":
+                m = re.compile(r"[0-9a-fA-F]{1,2}").match(s, self.i)
+            elif e == "u":
+                m = re.compile(r"[0-9a-fA-F]{1,4}").match(s, self.i)
+            elif e == "U":
+                m = re.compile(r"[0-9a-fA-F]{1,8}").match(s, self.i)
+            elif e in "01234567":
+                self.i -= 1
+                m = re.compile(r"[0-7]{1,3}").match(s, self.i)
+            elif e == "c":
+                raise ObfuscationError("ansi_c_escape")
+            if m is None:
+                out.append((e, True))
+                continue
+            self.i = m.end()
+            code = int(m.group(0), 8 if e in "01234567" else 16)
+            # Printable characters never need a numeric escape: this only hides text.
+            if 0x20 <= code < 0x7F or code == 0 or code > 0x10FFFF:
+                raise ObfuscationError("ansi_c_escape")
+            out.append((chr(code), True))
 
-    if in_single or in_double or escaped:
-        return [], "unterminated_quote_or_escape"
-
-    tail = "".join(buf).strip()
-    if tail:
-        raw_chunks.append((tail, ""))
-
-    segments: list[tuple[str, bool, bool]] = []
-    prev_was_pipe = False
-    for text, op in raw_chunks:
-        is_pipe = op in ("|", "|&")
-        if text:
-            segments.append((text, prev_was_pipe, is_pipe))
-        prev_was_pipe = is_pipe
-    return segments, None
-
-
-def _extract_redirections(tokens: list[str]) -> tuple[list[str], list[Redirection]]:
-    """Separate output redirections (>, >>, >|, 1>, 2>, &>) from argv tokens."""
-    cleaned: list[str] = []
-    redirs: list[Redirection] = []
-    redir_re = re.compile(r"^(?:[0-9]|&)?(>>|>\||>)(.*)$")
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        m = redir_re.match(tok)
+    def _dollar(self, quoted: bool) -> list[Atom]:
+        """Parse an expansion; self.i points at '$'."""
+        s = self.s
+        nxt = s[self.i + 1 : self.i + 2]
+        if nxt == "(":
+            raise ObfuscationError("command_substitution")
+        if nxt == "'" and not quoted:
+            self.i += 2
+            return self._ansi()
+        if nxt == '"' and not quoted:
+            self.i += 1
+            return []
+        if nxt == "[":
+            end = s.find("]", self.i)
+            if end < 0:
+                raise ShellSyntaxError("unterminated_expansion")
+            body = s[self.i : end]
+            if "`" in body or "$(" in body:
+                raise ObfuscationError("command_substitution")
+            self.i = end + 1
+            return [Var("?", "?", (), quoted)]
+        if nxt == "{":
+            return [self._braced(quoted)]
+        m = _NAME_RE.match(s, self.i + 1)
         if m:
-            op = m.group(1)
-            rest = m.group(2)
-            if rest:
-                if not rest.startswith("&"):
-                    redirs.append(Redirection(operator=op, target=rest))
-            elif i + 1 < len(tokens):
-                nxt = tokens[i + 1]
-                if not nxt.startswith("&"):
-                    redirs.append(Redirection(operator=op, target=nxt))
-                i += 1
-            i += 1
-            continue
-        cleaned.append(tok)
-        i += 1
-    return cleaned, redirs
+            self.i = m.end()
+            name = m.group(0)
+        elif nxt and nxt in "@*#?$!-0123456789":
+            self.i += 2
+            name = nxt
+        else:
+            self.i += 1
+            return [("$", True)]
+        if name == "IFS":
+            raise ObfuscationError("ifs_manipulation")
+        return [Var(name, "", (), quoted)]
 
-
-def _base_exec(token: str) -> str:
-    return token.rsplit("/", 1)[-1]
-
-
-def _unwrap_tokens(tokens: list[str]) -> tuple[list[str], dict[str, str], list[str]]:
-    """Strip leading env assignments and transparent command wrappers."""
-    env_map: dict[str, str] = {}
-    nested: list[str] = []
-    cur = list(tokens)
-
-    for _ in range(8):
-        if not cur:
-            break
-        # Leading KEY=VAL assignments
-        while cur and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", cur[0]):
-            k, v = cur[0].split("=", 1)
-            env_map[k] = v
-            cur = cur[1:]
-        if not cur:
-            break
-
-        head = _base_exec(cur[0])
-        if head == "env":
-            idx = 1
-            while idx < len(cur):
-                tok = cur[idx]
-                if tok in ("-i", "--ignore-environment", "-0", "--null", "-v", "--debug"):
-                    idx += 1
-                elif tok in ("-u", "--unset", "-C", "--chdir") and idx + 1 < len(cur):
-                    idx += 2
-                elif tok == "--":
-                    idx += 1
+    def _braced(self, quoted: bool) -> Var:
+        s = self.s
+        j = self.i + 2
+        depth = 1
+        q = ""
+        while j < self.n:
+            ch = s[j]
+            if ch == "\\" and q != "'":
+                j += 2
+                continue
+            if q:
+                if ch == q:
+                    q = ""
+            elif ch in "'\"":
+                q = ch
+            elif ch == "{" and s[j - 1] == "$":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
                     break
-                elif tok.startswith("-"):
-                    idx += 1
-                elif "=" in tok and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
-                    k, v = tok.split("=", 1)
-                    env_map[k] = v
-                    idx += 1
-                else:
+            j += 1
+        if depth or j >= self.n:
+            raise ShellSyntaxError("unterminated_expansion")
+        body = s[self.i + 2 : j]
+        self.i = j + 1
+        # Backticks and $( run code even inside operators that are otherwise opaque here.
+        inner = _Lexer(body, self.depth + 1).fragment(heredoc=False)
+        m = _NAME_RE.match(body)
+        name = m.group(0) if m else body[:1]
+        rest = body[m.end() :] if m else body[1:]
+        if name == "IFS":
+            raise ObfuscationError("ifs_manipulation")
+        if m and not rest:
+            return Var(name, "", (), quoted)
+        if not m and not rest and name in "@*#?$!-0123456789":
+            return Var(name, "", (), quoted)
+        for op in (":-", ":=", "-", "=", ":+", "+"):
+            if rest.startswith(op):
+                alt = tuple(_Lexer(rest[len(op) :], self.depth + 1).fragment(heredoc=quoted))
+                return Var(name, ":+" if "+" in op else ":-", alt, quoted)
+        del inner
+        return Var(name or "?", "?", (), quoted)
+
+    def fragment(self, heredoc: bool) -> list[Atom]:
+        """Lex the whole text as one word body (no metacharacters)."""
+        out: list[Atom] = []
+        while self.i < self.n:
+            ch = self.s[self.i]
+            if ch == "`":
+                raise ObfuscationError("backtick_substitution")
+            if ch == "$":
+                out.extend(self._dollar(heredoc))
+            elif ch == "\\" and self.i + 1 < self.n:
+                e = self.s[self.i + 1]
+                self.i += 2
+                if e == "\n":
+                    continue
+                if heredoc and e not in "$`\\":
+                    out.append(("\\", True))
+                out.append((e, True))
+            elif not heredoc and ch == "'":
+                self.i += 1
+                self._single(out)
+            elif not heredoc and ch == '"':
+                self.i += 1
+                self._double(out)
+            else:
+                out.append((ch, heredoc))
+                self.i += 1
+        return out
+
+    def _single(self, out: list[Atom]) -> None:
+        end = self.s.find("'", self.i)
+        if end < 0:
+            raise ShellSyntaxError("unterminated_quote_or_escape")
+        out.extend((c, True) for c in self.s[self.i : end])
+        self.i = end + 1
+
+    def _double(self, out: list[Atom]) -> None:
+        s = self.s
+        while True:
+            if self.i >= self.n:
+                raise ShellSyntaxError("unterminated_quote_or_escape")
+            ch = s[self.i]
+            if ch == '"':
+                self.i += 1
+                return
+            if ch == "`":
+                raise ObfuscationError("backtick_substitution")
+            if ch == "$":
+                out.extend(self._dollar(True))
+                continue
+            if ch == "\\" and self.i + 1 < self.n:
+                e = s[self.i + 1]
+                self.i += 2
+                if e == "\n":
+                    continue
+                if e not in '$`"\\':
+                    out.append(("\\", True))
+                out.append((e, True))
+                continue
+            out.append((ch, True))
+            self.i += 1
+
+    # -- words and tokens
+
+    def word(self) -> Word | None:
+        """Read one word at self.i, or None when a metacharacter is next."""
+        s = self.s
+        out: list[Atom] = []
+        started = False
+        simple = True
+        start = self.i
+        while self.i < self.n:
+            ch = s[self.i]
+            if ch in _META:
+                if ch == "(" and simple and out and _ASSIGN_RE.fullmatch("".join(a[0] for a in out)):  # type: ignore[index]
+                    self._array()
+                    out.append((UNKNOWN, True))
+                    simple = False
+                    continue
+                break
+            started = True
+            if ch == "\\":
+                if self.i + 1 >= self.n:
+                    raise ShellSyntaxError("unterminated_quote_or_escape")
+                e = s[self.i + 1]
+                self.i += 2
+                if e != "\n":
+                    out.append((e, True))
+                    simple = False
+            elif ch == "'":
+                self.i += 1
+                simple = False
+                self._single(out)
+            elif ch == '"':
+                self.i += 1
+                simple = False
+                self._double(out)
+            elif ch == "`":
+                raise ObfuscationError("backtick_substitution")
+            elif ch == "$":
+                simple = False
+                out.extend(self._dollar(False))
+            else:
+                out.append((ch, False))
+                self.i += 1
+        if not started or (not out and simple):
+            # Only a line continuation was consumed.
+            if self.i > start and self.i < self.n and s[self.i] not in _META:
+                return self.word()
+            return None
+        literal = "".join(a[0] for a in out) if simple else None  # type: ignore[index]
+        assign = _assignment(out)
+        alts = [out] if assign else _brace_expand(out)
+        return Word(alternatives=alts, literal=literal, assign=assign)
+
+    def _array(self) -> None:
+        self.i += 1
+        while True:
+            self._blank(newlines=True)
+            if self.i >= self.n:
+                raise ShellSyntaxError("unterminated_array")
+            if self.s[self.i] == ")":
+                self.i += 1
+                return
+            if self.word() is None:
+                raise ShellSyntaxError("bad_array")
+
+    def _blank(self, newlines: bool = False) -> None:
+        s = self.s
+        while self.i < self.n:
+            ch = s[self.i]
+            if ch in " \t" or (newlines and ch == "\n"):
+                self.i += 1
+            elif ch == "\\" and s[self.i + 1 : self.i + 2] == "\n":
+                self.i += 2
+            elif ch == "#":
+                end = s.find("\n", self.i)
+                self.i = self.n if end < 0 else end
+            else:
+                return
+
+    def _arith_end(self) -> int:
+        """If '((' at self.i closes with an adjacent '))', return the end offset, else -1."""
+        depth = 0
+        j = self.i
+        limit = min(self.n, self.i + 2000)
+        while j < limit:
+            ch = self.s[j]
+            if ch in "'\"\\`\n":
+                return -1
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 1:
+                    return j + 2 if self.s[j + 1 : j + 2] == ")" else -1
+            j += 1
+        return -1
+
+    def _heredocs(self) -> None:
+        for redir, delim, strip, quoted in self.pending:
+            lines: list[str] = []
+            while self.i < self.n:
+                end = self.s.find("\n", self.i)
+                end = self.n if end < 0 else end
+                line = self.s[self.i : end]
+                self.i = min(self.n, end + 1)
+                if strip:
+                    line = line.lstrip("\t")
+                if line == delim:
                     break
-            cur = cur[idx:]
-            continue
+                lines.append(line)
+            body = "\n".join(lines) + "\n"
+            if quoted:
+                redir.here_text = [(c, True) for c in body]
+            else:
+                redir.here_text = _Lexer(body, self.depth + 1).fragment(heredoc=True)
+        self.pending.clear()
 
-        if head in _SIMPLE_WRAPPERS:
-            idx = 1
-            while idx < len(cur) and cur[idx].startswith("-"):
-                flag = cur[idx]
-                if head == "sudo" and flag in ("-u", "-g", "-C", "-h", "-p", "-r", "-t") and idx + 1 < len(cur):
-                    idx += 2
-                elif head == "nice" and flag == "-n" and idx + 1 < len(cur):
-                    idx += 2
-                elif flag == "--":
-                    idx += 1
+    def _redir(self) -> Redir:
+        s = self.s
+        ops = ("&>>", "<<<", "<<-", "&>", "<<", "<&", "<>", ">>", ">|", ">&", "<", ">")
+        op = next(o for o in ops if s.startswith(o, self.i))
+        self.i += len(op)
+        if op in ("<", ">") and s[self.i : self.i + 1] == "(":
+            raise ObfuscationError("process_substitution")
+        if op in (">", ">>") and s[self.i : self.i + 1] in ("!", "|"):
+            self.i += 1  # zsh spelling of >|
+        self._blank()
+        start = self.i
+        target = self.word()
+        if target is None:
+            raise ShellSyntaxError("missing_redirection_target")
+        redir = Redir(op, target)
+        if op in ("<<", "<<-"):
+            raw = s[start : self.i]
+            if any(isinstance(a, Var) for a in target.alternatives[0]):
+                raise ShellSyntaxError("dynamic_heredoc_delimiter")
+            delim = "".join(a[0] for a in target.alternatives[0])  # type: ignore[index]
+            self.pending.append((redir, delim, op == "<<-", any(c in raw for c in "'\"\\")))
+        return redir
+
+    def tokens(self) -> list[tuple[str, Any]]:
+        s = self.s
+        out: list[tuple[str, Any]] = []
+        while True:
+            self._blank()
+            if self.i >= self.n:
+                if self.pending:
+                    self._heredocs()
+                return out
+            ch = s[self.i]
+            if ch == "\n":
+                self.i += 1
+                out.append(("op", "\n"))
+                if self.pending:
+                    self._heredocs()
+                continue
+            if ch in "<>" or s.startswith("&>", self.i):
+                out.append(("redir", self._redir()))
+                continue
+            if s.startswith("((", self.i):
+                end = self._arith_end()
+                if end > 0:
+                    if "$(" in s[self.i : end]:
+                        raise ObfuscationError("command_substitution")
+                    out.append(("arith", None))
+                    self.i = end
+                    continue
+            if ch in _META:
+                for op in (";;&", "&&", "||", "|&", ";;", ";&", ";|", "|", "&", ";", "(", ")"):
+                    if s.startswith(op, self.i):
+                        self.i += len(op)
+                        out.append(("op", op))
+                        break
+                continue
+            w = self.word()
+            if w is None:
+                continue
+            if self.i < self.n and s[self.i] in "<>" and w.literal is not None:
+                if w.literal.isdigit() or re.fullmatch(r"\{[A-Za-z_]\w*\}", w.literal):
+                    out.append(("redir", self._redir()))
+                    continue
+            out.append(("word", w))
+
+
+def _assignment(atoms: list[Atom]) -> tuple[str, bool, bool, list[Atom]] | None:
+    head: list[str] = []
+    for k, atom in enumerate(atoms):
+        if isinstance(atom, Var) or atom[1]:
+            return None
+        head.append(atom[0])
+        if atom[0] == "=":
+            m = _ASSIGN_RE.fullmatch("".join(head))
+            return (m.group(1), bool(m.group(3)), bool(m.group(2)), atoms[k + 1 :]) if m else None
+        if k > 200:
+            return None
+    return None
+
+
+def _brace_expand(atoms: list[Atom]) -> list[list[Atom]]:
+    opens = sum(1 for a in atoms if a == ("{", False))
+    if not opens:
+        return [atoms]
+    if opens > 32:
+        raise ShellSyntaxError("brace_expansion_limit")
+    out: list[list[Atom]] = []
+    todo = [atoms]
+    while todo:
+        cur = todo.pop()
+        hit = _first_brace(cur)
+        if hit is None:
+            out.append(cur)
+        else:
+            start, end, items = hit
+            todo.extend(cur[:start] + item + cur[end + 1 :] for item in reversed(items))
+        if len(out) + len(todo) > _MAX_BRACE_WORDS:
+            raise ShellSyntaxError("brace_expansion_limit")
+    return out
+
+
+def _first_brace(atoms: list[Atom]) -> tuple[int, int, list[list[Atom]]] | None:
+    for start, atom in enumerate(atoms):
+        if atom != ("{", False):
+            continue
+        depth = 0
+        cuts = [start]
+        for j in range(start, len(atoms)):
+            a = atoms[j]
+            if a == ("{", False):
+                depth += 1
+            elif a == (",", False) and depth == 1:
+                cuts.append(j)
+            elif a == ("}", False):
+                depth -= 1
+                if depth == 0:
+                    cuts.append(j)
+                    if len(cuts) > 2:
+                        return start, j, [atoms[x + 1 : y] for x, y in zip(cuts, cuts[1:])]
+                    body = atoms[start + 1 : j]
+                    if not any(isinstance(b, Var) for b in body):
+                        seq = _sequence("".join(b[0] for b in body))  # type: ignore[index]
+                        if seq is not None:
+                            return start, j, [[(c, True) for c in item] for item in seq]
                     break
-                else:
-                    idx += 1
-            cur = cur[idx:]
-            continue
-
-        if head == "timeout":
-            idx = 1
-            while idx < len(cur) and cur[idx].startswith("-"):
-                if cur[idx] in ("-k", "-s", "--kill-after", "--signal") and idx + 1 < len(cur):
-                    idx += 2
-                else:
-                    idx += 1
-            # Skip duration argument
-            if idx < len(cur):
-                idx += 1
-            cur = cur[idx:]
-            continue
-
-        if head == "stdbuf":
-            idx = 1
-            while idx < len(cur) and cur[idx].startswith("-"):
-                if cur[idx] in ("-i", "-o", "-e") and idx + 1 < len(cur):
-                    idx += 2
-                else:
-                    idx += 1
-            cur = cur[idx:]
-            continue
-
-        break
-
-    if cur:
-        head = _base_exec(cur[0])
-        # sh/bash/zsh -c "<nested>"
-        if head in _SHELL_EXECUTABLES:
-            for idx, tok in enumerate(cur[1:], start=1):
-                if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
-                    if idx + 1 < len(cur):
-                        nested.append(cur[idx + 1])
-                    break
-        # xargs <cmd ...>
-        elif head == "xargs":
-            idx = 1
-            while idx < len(cur) and cur[idx].startswith("-"):
-                if cur[idx] in ("-I", "-n", "-L", "-P", "-d", "-E", "-s") and idx + 1 < len(cur):
-                    idx += 2
-                else:
-                    idx += 1
-            if idx < len(cur):
-                nested.append(" ".join(shlex.quote(t) for t in cur[idx:]))
-        # find ... -exec <cmd ...> \;
-        elif head == "find":
-            for marker in ("-exec", "-execdir", "-ok", "-okdir"):
-                if marker in cur:
-                    m_idx = cur.index(marker) + 1
-                    end_idx = m_idx
-                    while end_idx < len(cur) and cur[end_idx] not in (";", "+"):
-                        end_idx += 1
-                    if end_idx > m_idx:
-                        nested.append(" ".join(shlex.quote(t) for t in cur[m_idx:end_idx]))
-
-    return cur, env_map, nested
+    return None
 
 
-def parse_command(command: str, _depth: int = 0) -> ParseResult:
-    """Parse a shell command into normalized segments with nested unwrapping."""
-    raw = command.strip()
-    if not raw:
-        return ParseResult(raw=raw, segments=[])
+def _sequence(body: str) -> list[str] | None:
+    m = re.fullmatch(r"(-?\d{1,9})\.\.(-?\d{1,9})(?:\.\.(-?\d{1,9}))?", body)
+    if m:
+        lo, hi, step = int(m.group(1)), int(m.group(2)), abs(int(m.group(3) or 1)) or 1
+    elif re.fullmatch(r"[A-Za-z]\.\.[A-Za-z]", body):
+        lo, hi, step = ord(body[0]), ord(body[3]), 1
+    else:
+        return None
+    if abs(hi - lo) // step >= _MAX_BRACE_WORDS:
+        raise ShellSyntaxError("brace_expansion_limit")
+    values = range(lo, hi + 1, step) if lo <= hi else range(lo, hi - 1, -step)
+    return [str(v) if m else chr(v) for v in values]
 
-    obf_flags = _detect_unquoted_substitutions(raw)
-    raw_segments, split_err = split_pipeline_segments(raw)
-    if split_err:
-        return ParseResult(
-            raw=raw,
-            segments=[],
-            obfuscation_flags=obf_flags,
-            parse_error=split_err,
-        )
 
-    parsed_segments: list[ParsedSegment] = []
-    for seg_text, pipe_from, pipe_to in raw_segments:
+# --------------------------------------------------------------------------- parser
+
+
+_CLOSERS = frozenset({"then", "else", "elif", "fi", "do", "done", "esac", "}"})
+
+
+class _Parser:
+    def __init__(self, tokens: list[tuple[str, Any]]) -> None:
+        self.t = tokens
+        self.p = 0
+        self.depth = 0
+
+    def _op(self, *ops: str) -> bool:
+        return self.p < len(self.t) and self.t[self.p][0] == "op" and self.t[self.p][1] in ops
+
+    def _kw(self, *words: str) -> bool:
+        return self.p < len(self.t) and self.t[self.p][0] == "word" and self.t[self.p][1].literal in words
+
+    def _expect_kw(self, word: str) -> None:
+        if not self._kw(word):
+            raise ShellSyntaxError(f"expected_{word}")
+        self.p += 1
+
+    def _skip_nl(self) -> None:
+        while self._op("\n"):
+            self.p += 1
+
+    def program(self) -> Node:
+        node = self.list_()
+        if self.p < len(self.t):
+            raise ShellSyntaxError("unexpected_token")
+        return node
+
+    def list_(self, required: bool = False) -> Node:
+        items: list[tuple[Node, bool]] = []
+        while True:
+            while self._op("\n", ";"):
+                self.p += 1
+            if self.p >= len(self.t) or self._op(")", ";;", ";&", ";;&", ";|") or self._kw(*_CLOSERS):
+                break
+            node = self.and_or()
+            background = self._op("&")
+            items.append((node, background))
+            if self._op("&", ";", "\n"):
+                self.p += 1
+            else:
+                break
+        if required and not items:
+            raise ShellSyntaxError("empty_compound")
+        return Node("list", items)
+
+    def and_or(self) -> Node:
+        parts: list[tuple[str, Node]] = [("", self.pipeline())]
+        while self._op("&&", "||"):
+            op = self.t[self.p][1]
+            self.p += 1
+            self._skip_nl()
+            parts.append((op, self.pipeline()))
+        return Node("andor", parts)
+
+    def pipeline(self) -> Node:
+        while self._kw("!", "time"):
+            timed = self._kw("time")
+            self.p += 1
+            if timed and self._kw("-p"):
+                self.p += 1
+        cmds = [self.command()]
+        while self._op("|", "|&"):
+            self.p += 1
+            self._skip_nl()
+            cmds.append(self.command())
+        return Node("pipe", cmds)
+
+    def _redirs(self, node: Node) -> Node:
+        while self.p < len(self.t) and self.t[self.p][0] == "redir":
+            node.redirs.append(self.t[self.p][1])
+            self.p += 1
+        return node
+
+    def command(self) -> Node:
+        self.depth += 1
+        if self.depth > _MAX_NESTING:
+            raise ShellSyntaxError("nesting_too_deep")
         try:
-            tokens = shlex.split(seg_text, posix=True)
-        except ValueError:
-            return ParseResult(
-                raw=raw,
-                segments=parsed_segments,
-                obfuscation_flags=obf_flags,
-                parse_error="shlex_parse_error",
-            )
-        if not tokens:
-            continue
+            return self._command()
+        finally:
+            self.depth -= 1
 
-        arg_tokens, redirections = _extract_redirections(tokens)
-        unwrapped, env_map, nested = _unwrap_tokens(arg_tokens)
+    def _command(self) -> Node:
+        if self.p >= len(self.t):
+            raise ShellSyntaxError("missing_command")
+        kind, val = self.t[self.p]
+        if kind == "arith":
+            self.p += 1
+            return self._redirs(Node("test"))
+        if self._op("("):
+            self.p += 1
+            body = self.list_(required=True)
+            if not self._op(")"):
+                raise ShellSyntaxError("unclosed_subshell")
+            self.p += 1
+            return self._redirs(Node("sub", [body]))
+        if kind == "op":
+            raise ShellSyntaxError("unexpected_operator")
+        lit = val.literal if kind == "word" else None
+        if lit == "{":
+            self.p += 1
+            body = self.list_(required=True)
+            self._expect_kw("}")
+            return self._redirs(Node("group", [body]))
+        if lit == "if":
+            return self._if()
+        if lit in ("while", "until"):
+            self.p += 1
+            cond = self.list_(required=True)
+            return self._redirs(Node("loop", [cond, self._do_group()], name=lit))
+        if lit in ("for", "select"):
+            return self._for()
+        if lit == "case":
+            return self._case()
+        if lit == "function":
+            self.p += 1
+            name = self._name()
+            if self._op("("):
+                self.p += 1
+                if not self._op(")"):
+                    raise ShellSyntaxError("bad_function")
+                self.p += 1
+            self._skip_nl()
+            return Node("func", [self.command()], name=name)
+        if lit == "coproc":
+            self.p += 1
+            nxt = self.t[self.p + 1 : self.p + 2]
+            if nxt and (nxt[0] == ("op", "(") or (nxt[0][0] == "word" and nxt[0][1].literal == "{")):
+                if not self._kw("{"):
+                    self.p += 1  # coproc NAME compound
+            return Node("sub", [self.command()])
+        if lit == "[[":
+            while not self._kw("]]"):
+                self.p += 1
+                if self.p >= len(self.t):
+                    raise ShellSyntaxError("unclosed_test")
+            self.p += 1
+            return self._redirs(Node("test"))
+        if lit in _CLOSERS or lit == "in":
+            raise ShellSyntaxError("unexpected_keyword")
+        if kind == "word" and self.t[self.p + 1 : self.p + 2] == [("op", "(")]:
+            name = self._name()
+            self.p += 1
+            if not self._op(")"):
+                raise ShellSyntaxError("unexpected_parenthesis")
+            self.p += 1
+            self._skip_nl()
+            return Node("func", [self.command()], name=name)
 
-        for key in env_map:
-            if key in _DANGEROUS_ENV_KEYS or key == "PATH":
-                obf_flags.append(f"dangerous_env:{key}")
+        node = Node("simple")
+        while self.p < len(self.t):
+            kind, val = self.t[self.p]
+            if kind == "word":
+                node.parts.append(val)
+            elif kind == "redir":
+                node.redirs.append(val)
+            else:
+                break
+            self.p += 1
+        if self._op("("):
+            raise ShellSyntaxError("unexpected_parenthesis")
+        return node
 
-        executable = _base_exec(unwrapped[0]) if unwrapped else ""
-        args = unwrapped[1:] if len(unwrapped) > 1 else []
+    def _name(self) -> str:
+        if self.p >= len(self.t) or self.t[self.p][0] != "word" or self.t[self.p][1].literal is None:
+            raise ShellSyntaxError("bad_name")
+        self.p += 1
+        return str(self.t[self.p - 1][1].literal)
 
-        seg = ParsedSegment(
-            raw=seg_text,
-            tokens=unwrapped,
-            executable=executable,
-            args=args,
-            env_assignments=env_map,
-            redirections=redirections,
-            pipe_from_prev=pipe_from,
-            pipe_to_next=pipe_to,
-            nested_commands=nested,
-        )
-        parsed_segments.append(seg)
+    def _do_group(self) -> Node:
+        while self._op("\n", ";"):
+            self.p += 1
+        if self._kw("{"):
+            self.p += 1
+            body = self.list_(required=True)
+            self._expect_kw("}")
+            return body
+        self._expect_kw("do")
+        body = self.list_(required=True)
+        self._expect_kw("done")
+        return body
 
-        if _depth < _MAX_UNWRAP_DEPTH:
-            for child_cmd in nested:
-                child = parse_command(child_cmd, _depth=_depth + 1)
-                obf_flags.extend(child.obfuscation_flags)
-                if child.parse_error and not seg.parse_error:
-                    seg.parse_error = child.parse_error
-                parsed_segments.extend(child.segments)
+    def _if(self) -> Node:
+        branches: list[tuple[Node, Node]] = []
+        other: Node | None = None
+        self.p += 1
+        while True:
+            cond = self.list_(required=True)
+            self._expect_kw("then")
+            branches.append((cond, self.list_(required=True)))
+            if self._kw("elif"):
+                self.p += 1
+                continue
+            if self._kw("else"):
+                self.p += 1
+                other = self.list_(required=True)
+            self._expect_kw("fi")
+            return self._redirs(Node("if", [branches, other]))
 
-    return ParseResult(
-        raw=raw,
-        segments=parsed_segments,
-        obfuscation_flags=list(dict.fromkeys(obf_flags)),
-    )
+    def _for(self) -> Node:
+        self.p += 1
+        if self.p < len(self.t) and self.t[self.p][0] == "arith":
+            self.p += 1
+            return self._redirs(Node("for", [None, self._do_group()], name="_"))
+        name = self._name()
+        words: list[Word] | None = None
+        self._skip_nl()
+        if self._kw("in"):
+            self.p += 1
+            words = []
+            while self.p < len(self.t) and self.t[self.p][0] == "word":
+                words.append(self.t[self.p][1])
+                self.p += 1
+            if not self._op(";", "\n"):
+                raise ShellSyntaxError("bad_for")
+        return self._redirs(Node("for", [words, self._do_group()], name=name))
+
+    def _case(self) -> Node:
+        self.p += 1
+        if self.p >= len(self.t) or self.t[self.p][0] != "word":
+            raise ShellSyntaxError("bad_case")
+        self.p += 1
+        self._skip_nl()
+        self._expect_kw("in")
+        bodies: list[Node] = []
+        while True:
+            self._skip_nl()
+            if self._kw("esac"):
+                self.p += 1
+                return self._redirs(Node("case", bodies))
+            if self._op("("):
+                self.p += 1
+            while self.p < len(self.t) and (self.t[self.p][0] == "word" or self._op("|")):
+                self.p += 1
+            if not self._op(")"):
+                raise ShellSyntaxError("bad_case")
+            self.p += 1
+            bodies.append(self.list_())
+            if self._op(";;", ";&", ";;&", ";|"):
+                self.p += 1
+            elif not self._kw("esac"):
+                raise ShellSyntaxError("bad_case")
+
+
+def parse_command(command: str) -> Node:
+    """Parse a shell command into a syntax tree or raise ``ShellSyntaxError``."""
+    if len(command) > MAX_COMMAND_LENGTH:
+        raise ShellSyntaxError("command_too_long")
+    if any(c == "\0" or "\ud800" <= c <= "\udfff" or UNKNOWN <= c <= G_BRACKET for c in command):
+        raise ShellSyntaxError("invalid_character")
+    try:
+        return _Parser(_Lexer(command).tokens()).program()
+    except RecursionError:
+        raise ShellSyntaxError("nesting_too_deep") from None

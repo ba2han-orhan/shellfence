@@ -8,9 +8,9 @@ import os
 import sys
 from pathlib import Path
 
-from .hooks import handle_claude_hook_json
-from .policy import Policy, evaluate_command
-from .secrets import redact_text, scan_text
+from .hooks import deny_response, handle_claude_hook_json
+from .policy import Policy, PolicyError, evaluate_command
+from .secrets import decode_bytes, redact_text, scan_text
 
 
 def _load_policy(args: argparse.Namespace) -> Policy:
@@ -20,6 +20,11 @@ def _load_policy(args: argparse.Namespace) -> Policy:
         allow_network=bool(getattr(args, "allow_network", False)),
         allow_workspace_rm_rf=bool(getattr(args, "allow_workspace_rm_rf", False)),
     )
+
+
+def _read_stdin() -> bytes:
+    buffer = getattr(sys.stdin, "buffer", None)
+    return buffer.read() if buffer else sys.stdin.read().encode("utf-8", "surrogatepass")
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
@@ -40,19 +45,22 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:
-    pol = _load_policy(args)
-    raw = sys.stdin.read()
-    code, out = handle_claude_hook_json(raw, workspace=args.workspace, policy=pol)
+    # Claude Code only blocks on an explicit deny or exit code 2, so no error may escape from here.
+    try:
+        pol = _load_policy(args)
+        raw = _read_stdin().decode("utf-8")
+        # CLAUDE_PROJECT_DIR is set by Claude Code itself and does not move when the agent runs cd.
+        workspace = args.workspace or os.environ.get("CLAUDE_PROJECT_DIR") or None
+        code, out = handle_claude_hook_json(raw, workspace=workspace, policy=pol)
+    except Exception as exc:  # noqa: BLE001
+        code, out = 0, deny_response("hook.setup_error", f"{type(exc).__name__}: {ascii(exc)[:200]}; fail-closed.")
     if out:
         print(out)
     return code
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
-    if args.path == "-":
-        text = sys.stdin.read()
-    else:
-        text = Path(args.path).read_text(encoding="utf-8", errors="replace")
+    text = decode_bytes(_read_stdin() if args.path == "-" else Path(args.path).read_bytes())
 
     if args.redact:
         redacted, findings = redact_text(text)
@@ -97,7 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_hook = sub.add_parser("hook", help="Run as a PreToolUse hook reading JSON from stdin.")
     p_hook.add_argument("client", choices=["claude"], help="Agent client protocol.")
-    p_hook.add_argument("--workspace", help="Override workspace root (defaults to hook payload cwd).")
+    p_hook.add_argument("--workspace", help="Workspace root (default: CLAUDE_PROJECT_DIR, then the payload cwd).")
     p_hook.add_argument("--policy", help="Optional path to JSON policy file.")
     p_hook.add_argument("--allow-network", action="store_true", help="Allow benign outbound HTTP GET requests.")
     p_hook.set_defaults(func=_cmd_hook)
@@ -114,7 +122,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (PolicyError, OSError) as exc:
+        print(f"shellfence: {exc}", file=sys.stderr)
+        return 1 if args.subcmd == "scan" else 2
 
 
 if __name__ == "__main__":

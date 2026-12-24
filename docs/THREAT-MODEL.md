@@ -18,6 +18,8 @@
 ## Security Design Choices
 
 - **Fail-closed on opaque syntax:** Unclosed quotes, nested command substitution, process substitution, and dynamic `eval` are blocked or escalated to explicit approval (`ask`) rather than silently allowed.
+- **Unknown is not safe:** Variables and directories are tracked through every branch of a script. A path that depends on a value the checker cannot know is `ask` or `deny`, never `allow`.
+- **Hook errors block:** Claude Code only blocks on an explicit `deny` (or exit code 2), so the hook turns every error into a `deny`.
 - **Realpath symlink verification:** Target paths are canonicalized with `os.path.realpath` against the canonicalized workspace root so workspace-local symlinks pointing outside the root are caught.
 - **Zero-dependency standard library core:** Keeps startup latency minimal and avoids supply-chain exposure.
 - **Checksum-validated PII detectors:** IBAN (ISO 13616 MOD-97), Turkish National ID (11-digit checksum), and payment card numbers (Luhn) reduce false positives on arbitrary numeric identifiers.
