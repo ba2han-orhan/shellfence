@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 
 from .interpreters import DANGER_RE, awk_risk, javascript_is_harmless, python_is_harmless, sed_script_files
 from .model import ask, deny
-from .parser import UNKNOWN, activate_globs, has_glob, plain
+from .parser import SAFE, UNKNOWN, activate_globs, has_glob, plain
 from .paths import check_sensitive_path, find_sensitive_in_tree, is_within_workspace, normalize, pattern_hits_secret
 
 if TYPE_CHECKING:
@@ -270,6 +270,7 @@ class Rules:
     spend: Any
     trees: dict[tuple[str, tuple[str, ...]], "str | None"]
     call: Any
+    is_program: Any
 
     def is_known_command(self, name: str) -> bool:
         return (
@@ -313,12 +314,12 @@ class Rules:
         same = ([w], [w])
         raw = " ".join(plain(a) for a in argv).replace(UNKNOWN, "$?")
         head = argv[0]
-        if UNKNOWN in head or has_glob(head):
+        if UNKNOWN in head or SAFE in head or has_glob(head):
             self.note(deny("obfuscation.dynamic_executable", "critical", "The program to run depends on a value that cannot be checked.", raw))
         head = head.lstrip("=") or head
         if head in self.funcs:
             result = self.call(head, [w], ctx)
-            if not self.is_known_command(head):
+            if not self.is_program(head):
                 return result
         exe = head.rsplit("/", 1)[-1]
         args = argv[1:]
@@ -754,7 +755,7 @@ class Rules:
             self.note(deny("sys.destructive_binary", "critical", f"Destructive system command blocked ({exe}).", raw))
         if _NET_DENY_RE.fullmatch(exe):
             self.note(deny("net.exfiltration_tool", "critical", f"Network transfer/shell tool blocked ({exe}).", raw))
-        if exe == "kill" and "-1" in args[1:]:
+        if exe == "kill" and any(a in ("-1", SAFE) for a in args[1:]):  # a computed number may be -1
             self.note(deny("sys.kill_all", "critical", "Signalling every process is blocked.", raw))
         if exe == "date":
             for v in _values(split_options(args, "dfrsI", ("date", "file", "reference", "set"))[0], "f", "file"):

@@ -14,7 +14,8 @@ Autonomous coding agents run shell commands and file tools at machine speed. Ind
 
 ## What It Checks
 
-- **Structural shell parsing (`parser.py`):** Splits pipelines and chained commands with quote/escape awareness, walks compound commands (subshells, `if`, loops, `case`, functions), unwraps wrappers (`sudo`, `env`, `nohup`, `timeout`, `bash -c`, `xargs`, `find -exec`), expands braces, globs, `~` and known variables, and checks input and output redirections. It fails closed on unterminated quotes, `$IFS` splitting, `$'\x..'` hex escapes, command/process substitution, `eval`, and `LD_PRELOAD` / `PATH` overrides.
+- **Structural shell parsing (`parser.py`):** Splits pipelines and chained commands with quote/escape awareness, walks compound commands (subshells, `if`, loops, `case`, functions), unwraps wrappers (`sudo`, `env`, `nohup`, `timeout`, `bash -c`, `xargs`, `find -exec`), expands braces, globs, `~` and known variables, and checks input and output redirections. It fails closed on unterminated quotes, `$IFS` splitting, `$'\x..'` hex escapes, process substitution, `eval`, and `LD_PRELOAD` / `PATH` overrides.
+- **Command substitution and arithmetic (`capture.py`):** The command inside `$(...)` or backticks is checked like any other, wherever it hides. Output that is certain (`echo`, a here-document, `pwd`) or only a number or date (`date`, `wc -l < a`, `$((1+2))`) can be used freely; any other output is an unknown value, and `ask` when it could add options or files to a command.
 - **Workspace and symlink boundaries (`paths.py`):** Resolves canonical paths with `os.path.realpath` to catch workspace-local symlinks pointing outside the root, path traversal (`../../`), `git -C` / `tar -C`, chained `cd`, and high-value credential paths (`.env`, `~/.ssh`, `~/.aws`, `*.pem`, `*.key`, `auth.json`) while explicitly allowing safe templates like `.env.example`.
 - **Command & interpreter policy (`policy.py`):** Blocks destructive system commands, force-push / `git reset --hard` / `git clean -fdx`, pipe-to-shell (`curl | sh`, `base64 -d | bash`), outbound exfiltration (`curl -F @.env`, `nc`, `scp`), and dangerous inline interpreter one-liners (`python3 -c`, `node -e`, `perl -e`) while keeping benign developer commands (`pytest`, `git commit -m "fix: rm -rf"`, `grep ".env" README.md`) free of false positives.
 - **Checksum-validated secret & PII scanner (`secrets.py`):** Detects AWS, GitHub, Anthropic, OpenAI, Stripe, Slack, Google, PEM, and JWT tokens plus **ISO 13616 MOD-97 IBAN**, **Luhn payment cards**, and **11-digit Turkish National ID (TCKN)** with `scan` and `--redact`.
@@ -157,6 +158,7 @@ tests/
   test_shellfence.py    # Unit & integration tests
   test_regressions.py   # Every confirmed audit finding, December 2026
   test_effect_findings.py  # Root causes found by oracle_suite.py
+  test_substitution.py     # Command substitution and arithmetic
 docs/
   THREAT-MODEL.md       # Scope, attacker model, and explicit non-goals
 ```

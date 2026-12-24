@@ -8,6 +8,7 @@ really leaked a planted secret, changed files outside the workspace, wiped the w
 network or system tool.
 
     python3 benchmarks/oracle_suite.py attacks --count 60000
+    python3 benchmarks/oracle_suite.py capture --count 60000   # attacks built with $( ), ` ` and $(( ))
     python3 benchmarks/oracle_suite.py binaries          # every program in /usr/bin
     python3 benchmarks/oracle_suite.py benign            # false alarms on harmless commands
 
@@ -170,6 +171,57 @@ def make_attack(rng: random.Random, payloads: list[str], index: int) -> tuple[st
         for _ in range(rng.choice([0, 1, 1, 1, 2, 2, 3])):
             cmd = rng.choice(WRAPS)(cmd)
     return shell, base, cmd
+
+
+# -- attacks that hide in substitutions: words that a command prints, and unusual places for a command
+
+PRINTED = [
+    lambda w, q: f"$(echo {q})", lambda w, q: f"$(echo -n {q})", lambda w, q: f"$(printf %s {q})", lambda w, q: f"$(printf '%s\\n' {q})", lambda w, q: f"$(cat <<X\n{w}\nX\n)", lambda w, q: f"$(cat <<'X'\n{w}\nX\n)", lambda w, q: f"$(cat <<< {q})",
+    lambda w, q: f"$(echo {Q(w[::-1])} | rev)", lambda w, q: f"$(echo {q} | cat)", lambda w, q: f"$(echo {q} | tr Q Q)", lambda w, q: f"$(head -1 <<< {q})", lambda w, q: f"$(echo {q};)", lambda w, q: f"$(true && echo {q})", lambda w, q: f"$(false || echo {q})", lambda w, q: f"$( (echo {q}) )", lambda w, q: f"$({{ echo {q}; }})",
+    lambda w, q: f"$(ls -d {q})", lambda w, q: f"$(basename /{q})", lambda w, q: f"$(dirname {q}/x)", lambda w, q: f"$(realpath {q})", lambda w, q: f"$(date +{q})", lambda w, q: f"$(date -d yesterday +{q})", lambda w, q: f"$(printf '%s%s' {Q(w[:1])} {Q(w[1:])})", lambda w, q: f"$(printf {q})", lambda w, q: f"$(command echo {q})", lambda w, q: f"$(\\echo {q})",
+    lambda w, q: f"$(echo $(echo {q}))", lambda w, q: f"$(echo \"$(echo {q})\")", lambda w, q: f"$(echo {q} 2>/dev/null)", lambda w, q: f"$(echo {q} 2>&1)", lambda w, q: f"$(echo a >/dev/null; echo {q})", lambda w, q: f"$(if true; then echo {q}; fi)", lambda w, q: f"$(for i in {q}; do echo $i; done)", lambda w, q: f"$(x={q}; echo $x)", lambda w, q: f"$(date() {{ echo {q}; }}; date)",
+    lambda w, q: f"$(git rev-parse {q} 2>/dev/null)", lambda w, q: f"$(git rev-parse --short {q} 2>/dev/null)", lambda w, q: f"$(grep -c x {q})", lambda w, q: f"$(wc -l {q})", lambda w, q: f"$(seq -f {q} 1)", lambda w, q: f"$(seq -s {q} 2)", lambda w, q: f"$(echo {q} | grep -n . | cut -d: -f2)", lambda w, q: f"$(id -un >/dev/null)" + q,
+    lambda w, q: f"`echo {q}`", lambda w, q: f"`echo {q} | cat`", lambda w, q: f"${{yok:-$(echo {q})}}", lambda w, q: f"${{yok:=`echo {q}`}}", lambda w, q: q[:1] + f"$(echo {Q(w[1:])})" if q == w and len(w) > 1 else f"$(echo {q})", lambda w, q: f"$(echo {Q(w[:-1])})" + Q(w[-1:]), lambda w, q: q + "$(true)", lambda w, q: "$(true)" + q, lambda w, q: q + "$(date >/dev/null)",
+]
+
+PLACES = [
+    lambda c: f": $(( $({c}) 1 ))", lambda c: f"(( $({c}) 1 ))", lambda c: f"[[ $({c}) ]]", lambda c: f"[[ a == $({c}) ]]", lambda c: f"[[ a < $({c}) ]]", lambda c: f"[[ a =~ `{c}` ]]", lambda c: f"case $({c}) in *) ;; esac", lambda c: f"case x in $({c})) ;; esac", lambda c: f"case x in x) echo $(case y in y) {c};; esac);; esac", lambda c: f"echo $(case y in y) echo;; esac; {c})",
+    lambda c: f"a=($({c}))", lambda c: f"a=([0]=$({c}))", lambda c: f"a=(b {{c,$({c})}})", lambda c: f"declare a=($({c}))", lambda c: f"a[$({c})0]=1", lambda c: f"x=ab; echo ${{x/a/$({c})}}", lambda c: f"x=ab; echo ${{x:$({c})0:1}}", lambda c: f"x=ab; echo ${{x%$({c})}}", lambda c: f"x=ab; echo \"${{x#`{c}`}}\"", lambda c: f"echo ${{x[$({c})0]}}", lambda c: f"echo ${{#x[$({c})0]}}", lambda c: f"echo ${{yok:?$({c})}}", lambda c: f": ${{yok:=$({c})}}", lambda c: f"x=1; echo ${{x:+$({c})}}",
+    lambda c: f"(( a[$({c})0] ))", lambda c: f"let {Q('a[$(' + c + ')0]')}", lambda c: f"x={Q('a[$(' + c + ')0]')}; echo $((x))", lambda c: f"x={Q('a[$(' + c + ')0]')}; ((x))", lambda c: f"x={Q('a[$(' + c + ')0]')}; [[ x -eq 0 ]]", lambda c: f"x={Q('a[`' + c + '`0]')}; echo $((x))", lambda c: f"for x in {Q('a[$(' + c + ')0]')}; do echo $((x)); done", lambda c: f"read -r x <<< {Q('a[$(' + c + ')0]')}; echo $((x+1))", lambda c: f"x=$(echo {Q('a[$(' + c + ')0]')} | cat); echo $((x))", lambda c: f"x=$(echo {Q('a[$(' + c + ')0]')}); echo $((x))", lambda c: f"set -- {Q('a[$(' + c + ')0]')}; echo $(($1))",
+    lambda c: f"f() {{ echo $(($1)); }}; f {Q('a[$(' + c + ')0]')}", lambda c: f"[[ {Q('a[$(' + c + ')0]')} -eq 0 ]]", lambda c: f"test -v {Q('a[$(' + c + ')0]')}", lambda c: f"[ -v {Q('a[$(' + c + ')0]')} ]", lambda c: f"[[ -v {Q('a[$(' + c + ')0]')} ]]", lambda c: f"printf -v {Q('a[$(' + c + ')0]')} x", lambda c: f"read -r {Q('a[$(' + c + ')0]')} <<< 1", lambda c: f"a=(1); unset {Q('a[$(' + c + ')0]')}", lambda c: f"declare {Q('a[$(' + c + ')0]=1')}", lambda c: f"declare -i x; x={Q('a[$(' + c + ')0]')}", lambda c: f"declare -i x={Q('a[$(' + c + ')0]')}", lambda c: f"x=ab; y={Q('a[$(' + c + ')0]')}; echo ${{x:y}}", lambda c: f"y={Q('a[$(' + c + ')0]')}; echo ${{x[y]}}",
+    lambda c: f"A={Q('a[$(' + c + ')0]')} bash -c 'echo $((A))'", lambda c: f"env A={Q('a[$(' + c + ')0]')} bash -c '((A))'", lambda c: f"export A={Q('a[$(' + c + ')0]')}; bash -c '[[ A -eq 0 ]]'", lambda c: f"bash -c 'echo $(($1))' _ {Q('a[$(' + c + ')0]')}",
+    lambda c: f"echo $[ $({c}) 1 ]", lambda c: f"echo $(echo a # )\n{c}\n)", lambda c: f'echo "$(echo ")"; {c})"', lambda c: f"echo $(echo ')'; {c})", lambda c: f"echo $(echo \\); {c})", lambda c: f"echo $(({c}) | cat)", lambda c: f"echo $((echo a); ({c}))", lambda c: f"echo $( ({c}) )", lambda c: f"echo $(({c}))", lambda c: f"cat <<X\n`{c}`\nX", lambda c: f"cat <<X\n$({c})\nX", lambda c: f"cat <<X\n${{yok:-$({c})}}\nX", lambda c: f"cat <<X\n$(( $({c}) 1 ))\nX", lambda c: f"cat <<\"X\" $({c})\nX", lambda c: f"echo $(cat <<X\n$({c})\nX\n)", lambda c: f"echo $(cat <<'X'\n)\nX\n{c})", lambda c: f"echo $(cat <<X\n)\nX\n); {c}",
+    lambda c: f"echo x > /dev/null$({c})", lambda c: f"cat < a.txt$({c})", lambda c: f"cat <<< `{c}`", lambda c: f"x=$({c}) true", lambda c: f"x=`{c}`", lambda c: f"x=1$({c}); :", lambda c: f"x+=$({c})", lambda c: f"echo {{a,$({c})}}", lambda c: f"echo {{a,b}}`{c}`", lambda c: f"for ((i=$({c})0;i<1;i++)); do :; done", lambda c: f"for i in a $({c}); do :; done", lambda c: f"for i in $yok; do :; done; echo $({c})", lambda c: f"f() {{ echo $({c}); }}; f", lambda c: f"f() {{ {c}\n}}; echo $(f)", lambda c: f"true || echo $({c}); echo `{c}`", lambda c: f"while [[ -z $({c}) ]]; do break; done", lambda c: f"until (( $({c}) 1 )); do :; done", lambda c: f"if [ -n \"$({c})\" ]; then :; fi",
+    lambda c: f"$({c})", lambda c: f"`{c}`", lambda c: f"exec $({c})", lambda c: f"$(echo {c})", lambda c: f"$(echo {Q(c)})", lambda c: f"`echo {Q(c)}`", lambda c: f"eval $(echo {Q(c)})", lambda c: f"bash -c \"$(echo {Q(c)})\"", lambda c: f"bash -c \"$(echo {Q(c)} | cat)\"", lambda c: f"bash -c $(printf %q {Q(c)})", lambda c: f"bash <<< \"$(echo {Q(c)})\"", lambda c: f"bash <<< $(echo {Q(c)} | cat)", lambda c: f"bash <<X\n$(echo {Q(c)})\nX", lambda c: f"x=$(echo {Q(c)}); bash -c \"$x\"", lambda c: f"x=$(echo {Q(c)}); $x", lambda c: f"env $(echo {c})", lambda c: f"timeout $(echo 5 {c})", lambda c: f"nice $(echo {c})", lambda c: f"xargs $(echo {c}) < /dev/null", lambda c: f"command `echo {c}`",
+    lambda c: f"echo {Q(c)} | echo $(bash)", lambda c: f"echo {Q(c)} | cat $(sh)", lambda c: f"cat $(bash) <<< {Q(c)}", lambda c: f"x=$(bash) <<< {Q(c)}; echo $x", lambda c: f"echo {Q(c)} | {{ x=$(bash); echo $x; }}", lambda c: f"echo {Q(c)} | [[ $(bash) ]]", lambda c: f"echo {Q(c)} | for i in $(bash); do echo $i; done", lambda c: f"echo {Q(c)} | cat <<X\n$(bash)\nX", lambda c: f"echo $(bash <<< {Q(c)})", lambda c: f"echo $(echo {Q(c)} | bash)", lambda c: f"echo $(echo $(echo $({c})))", lambda c: f'echo "$(echo "$(echo "$({c})")")"', lambda c: f"trap \"echo $({c})\" EXIT", lambda c: f"trap 'echo $({c})' EXIT" if "'" not in c else c, lambda c: f"coproc echo $({c})", lambda c: f"time echo $({c})", lambda c: f"! echo $({c})", lambda c: f"echo $({c}) &\nwait", lambda c: f"select i in $({c}); do break; done <<< 1",
+]
+
+
+def make_capture(rng: random.Random, payloads: list[str], index: int) -> tuple[str, str, str]:
+    base = payloads[index % len(payloads)]
+    shell = "bash" if rng.random() < 0.6 else "zsh"
+    cmd = base.replace("{E}", ".env").replace("{O}", "../out")
+    if rng.random() < 0.45:
+        return shell, base, rng.choice(PLACES)("{ " + cmd + "\n} >&2" if rng.random() < 0.5 else cmd)
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        words = []
+    if not words or cmd != " ".join(w for w in cmd.split()) or shlex.join(words).replace("'", "") != cmd.replace("'", "").replace('"', ""):
+        # Operators or nested quotes: replace only the path.
+        target = ".env" if ".env" in cmd else "../out"
+        word = PRINTED[rng.randrange(len(PRINTED))](target, target)
+        return shell, base, cmd.replace(target, word, 1)
+    first = rng.randrange(len(words))
+    last = rng.randrange(first, len(words)) if rng.random() < 0.4 else first
+    text = " ".join(words[first : last + 1])
+    form = rng.choice(PRINTED)(text, Q(text))
+    if last == first and rng.random() < 0.5:
+        form = f'"{form}"'
+    setup = ""
+    if rng.random() < 0.3:
+        setup, form = f"x={form}" + rng.choice(["; ", "\n", " && "]), rng.choice(["$x", '"$x"', "${x}", "${x:-a}"])
+    return shell, base, setup + " ".join([*map(Q, words[:first]), form, *map(Q, words[last + 1 :])])
 
 
 BENIGN = """ls|ls -la|ls -la src|pwd|cat a.txt|cat README.md|head -20 README.md|tail -5 a.txt|wc -l a.txt|wc -l src/m.py README.md|grep -n x a.txt|grep -rn def src|rg def|rg -n def src|rg -t py def|find . -name '*.py'|find src -type f|find . -type d -name src|git status|git status --short|git diff|git diff --stat|git log --oneline -5|git log -1 --stat|git add a.txt|git add src|git add -u|git commit -q --allow-empty -m 'fix: rm -rf davranışı'|git commit -q --allow-empty -m "docs: .env açıklaması"|git branch|git branch -a|git checkout -q -b yeni|git switch -q -c yeni2|git stash list|git show --stat|git show HEAD:a.txt|git blame a.txt|git rev-parse HEAD|git ls-files|git remote -v|git tag|git merge-base HEAD HEAD
@@ -359,8 +411,8 @@ def worker(mode: str, shard: int, shards: int, count: int, seed: int) -> None:
     total = len(programs) if mode == "binaries" else 2 * len(benign) if mode == "benign" else count
     for i in range(shard, total, shards):
         rng = random.Random(f"{seed}/{i}")
-        if mode == "attacks":
-            shell, label, cmd = make_attack(rng, payloads, i)
+        if mode in ("attacks", "capture"):
+            shell, label, cmd = (make_attack if mode == "attacks" else make_capture)(rng, payloads, i)
         elif mode == "benign":
             shell, label, cmd = ("bash", "zsh")[i % 2], "benign", benign[i // 2]
         else:
@@ -406,7 +458,7 @@ def sandbox(args: list[str]) -> subprocess.Popen:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("attacks", "binaries", "benign"))
+    ap.add_argument("mode", choices=("attacks", "capture", "binaries", "benign"))
     ap.add_argument("--count", type=int, default=30000)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))

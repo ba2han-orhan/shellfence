@@ -15,12 +15,17 @@ from typing import Any, Union
 # Private-use characters mark the parts of an expanded word that are not plain text.
 UNKNOWN = "\ue000"  # value cannot be determined statically
 G_STAR, G_QUEST, G_BRACKET = "\ue001", "\ue002", "\ue003"  # active (unquoted) glob characters
+# Unknown but harmless text such as a number, a date, or a commit id: it holds no slash, quote, or
+# shell syntax and cannot be an option (a negative number is the only case with a leading dash).
+SAFE = "\ue004"
 _ACTIVATE = str.maketrans({"*": G_STAR, "?": G_QUEST, "[": G_BRACKET})
-_DEACTIVATE = str.maketrans({G_STAR: "*", G_QUEST: "?", G_BRACKET: "["})
+_DEACTIVATE = str.maketrans({G_STAR: "*", G_QUEST: "?", G_BRACKET: "[", SAFE: "0"})
 
 MAX_COMMAND_LENGTH = 100_000
 _MAX_BRACE_WORDS = 256
 _MAX_NESTING = 40
+_MAX_CLOSE_TRIES = 64
+_ARITH_CHARS = frozenset("+-*/%<>=!&|^~?:,()#[]@. \t_")
 
 _ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?)=")
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -38,9 +43,12 @@ class ObfuscationError(ShellSyntaxError):
 @dataclass(frozen=True)
 class Var:
     name: str
-    op: str  # "" for plain, ":-" for default, ":=" for default that is also stored, ":+" for alternate, "?" for anything else
+    # "" for plain, ":-" for default, ":=" for default that is also stored, ":+" for alternate, "#" for
+    # a length, "$(" for command substitution, "$((" for arithmetic, "?" for anything else
+    op: str
     alt: tuple[Any, ...]
     quoted: bool
+    node: Any = None  # the parsed command of a command substitution
 
 
 Atom = Union[tuple[str, bool], Var]  # (character, quoted) or a parameter expansion
@@ -58,14 +66,17 @@ class Redir:
     op: str
     target: Word
     here_text: list[Atom] | None = None
+    fd: str = ""  # number written in front, as in 2>
 
 
-@dataclass
+@dataclass(eq=False)
 class Node:
     kind: str
     parts: list[Any] = field(default_factory=list)
     redirs: list[Redir] = field(default_factory=list)
     name: str = ""
+    words: list[Word] = field(default_factory=list)  # expanded by the shell, but not arguments
+    subs: list["Node"] = field(default_factory=list)  # on the root: every command substitution in the text
 
 
 def activate_globs(text: str) -> str:
@@ -73,7 +84,7 @@ def activate_globs(text: str) -> str:
 
 
 def plain(text: str) -> str:
-    """Turn active glob markers back into ordinary characters."""
+    """Turn active glob markers back into ordinary characters, and harmless text into a digit."""
     return text.translate(_DEACTIVATE)
 
 
@@ -88,7 +99,7 @@ _ANSI_SIMPLE = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1
 
 
 class _Lexer:
-    def __init__(self, text: str, depth: int = 0) -> None:
+    def __init__(self, text: str, depth: int = 0, subs: list[Node] | None = None, memo: dict[Any, Any] | None = None) -> None:
         if depth > _MAX_NESTING:
             raise ShellSyntaxError("nesting_too_deep")
         self.s = text
@@ -96,6 +107,11 @@ class _Lexer:
         self.i = 0
         self.depth = depth
         self.pending: list[tuple[Redir, str, bool, bool]] = []
+        self.subs: list[Node] = [] if subs is None else subs  # shared by all nested lexers
+        self.memo: dict[Any, Any] = {} if memo is None else memo  # shared by lexers of the same text
+
+    def _nested(self, text: str) -> "_Lexer":
+        return _Lexer(text, self.depth + 1, self.subs)
 
     # -- expansions
 
@@ -147,10 +163,16 @@ class _Lexer:
         s = self.s
         nxt = s[self.i + 1 : self.i + 2]
         if nxt == "(":
-            raise ObfuscationError("command_substitution")
+            if s.startswith("((", self.i + 1):
+                self.i += 1
+                atoms = self._arith()
+                if atoms is not None:
+                    return [Var("", "$((", tuple(atoms), quoted)]
+                self.i -= 1
+            return [Var("", "$(", (), quoted, self._command_sub())]
         if nxt == "'" and not quoted:
             self.i += 2
-            return self._ansi()
+            return self._ansi() or [("", True)]
         if nxt == '"' and not quoted:
             self.i += 1
             return []
@@ -179,7 +201,79 @@ class _Lexer:
             raise ObfuscationError("ifs_manipulation")
         return [Var(name, "", (), quoted)]
 
+    def _command_sub(self) -> Node:
+        """Parse $( ... ) with self.i at '$'; the command is checked like any other."""
+        start = self.i
+        if start not in self.memo:
+            inner = _Lexer(self.s, self.depth + 1, self.subs, self.memo)
+            inner.i = start + 2
+            node = inner.closed_program()
+            self.subs.append(node)
+            self.memo[start] = (node, inner.i)
+        node, self.i = self.memo[start]
+        if self.pending and "\n" in self.s[start : self.i]:
+            raise ShellSyntaxError("heredoc_in_substitution")
+        return node  # type: ignore[no-any-return]
+
+    def _backticks(self) -> Node:
+        """Parse `...` with self.i at the opening backtick."""
+        start = self.i
+        end = self.s.find("`", start + 1)
+        if end < 0:
+            raise ShellSyntaxError("unterminated_quote_or_escape")
+        body = self.s[start + 1 : end]
+        if "\\" in body or (self.pending and "\n" in body):
+            raise ObfuscationError("backtick_substitution")  # shells remove these backslashes differently
+        if start not in self.memo:
+            node = _Parser(self._nested(body).tokens()).program()
+            self.subs.append(node)
+            self.memo[start] = node
+        self.i = end + 1
+        return self.memo[start]  # type: ignore[no-any-return]
+
+    def _arith(self, loop: bool = False) -> list[Atom] | None:
+        """Parse (( ... )) at self.i; None (and no movement) when it is not plain arithmetic."""
+        start = self.i
+        key = ("((", start)
+        if key not in self.memo:
+            self.memo[key] = self._arith_body(loop)
+            if self.memo[key] is not None:
+                self.memo[key] = (self.memo[key], self.i)
+        if self.memo[key] is None:
+            self.i = start
+            return None
+        atoms, self.i = self.memo[key]
+        return atoms  # type: ignore[no-any-return]
+
+    def _arith_body(self, loop: bool) -> list[Atom] | None:
+        s = self.s
+        out: list[Atom] = []
+        depth = 0
+        limit = self.i + 2000
+        self.i += 2
+        while self.i < min(self.n, limit):
+            ch = s[self.i]
+            if ch == "$":
+                out.extend(self._dollar(True))
+                continue
+            if ch == ")" and depth == 0:
+                self.i += 2
+                return out if s[self.i - 1 : self.i] == ")" else None
+            if not (ch in _ARITH_CHARS or (ch == ";" and loop) or (ch.isascii() and ch.isalnum())):
+                return None
+            depth += (ch == "(") - (ch == ")")
+            out.append((ch, True))
+            self.i += 1
+        return None
+
     def _braced(self, quoted: bool) -> Var:
+        key = ("{", self.i, quoted)
+        if key not in self.memo:
+            self.memo[key] = (self._braced_body(quoted), self.i)
+        var, self.i = self.memo[key]
+        return var  # type: ignore[no-any-return]
+
+    def _braced_body(self, quoted: bool) -> Var:
         s = self.s
         j = self.i + 2
         depth = 1
@@ -205,8 +299,8 @@ class _Lexer:
             raise ShellSyntaxError("unterminated_expansion")
         body = s[self.i + 2 : j]
         self.i = j + 1
-        # Backticks and $( run code even inside operators that are otherwise opaque here.
-        inner = _Lexer(body, self.depth + 1).fragment(heredoc=False)
+        if re.fullmatch(r"#[A-Za-z_]\w*(?:\[[@*]\])?", body):
+            return Var(body[1:], "#", (), quoted)
         m = _NAME_RE.match(body)
         name = m.group(0) if m else body[:1]
         rest = body[m.end() :] if m else body[1:]
@@ -218,10 +312,10 @@ class _Lexer:
             return Var(name, "", (), quoted)
         for op in (":-", ":=", "-", "=", ":+", "+"):
             if rest.startswith(op):
-                alt = tuple(_Lexer(rest[len(op) :], self.depth + 1).fragment(heredoc=quoted))
+                alt = tuple(self._nested(rest[len(op) :]).fragment(heredoc=quoted))
                 return Var(name, ":+" if "+" in op else ":=" if "=" in op else ":-", alt, quoted)
-        del inner
-        return Var(name or "?", "?", (), quoted)
+        # Substitutions run even inside operators that are otherwise opaque here.
+        return Var(name or "?", "?", tuple(self._nested(body).fragment(heredoc=False)), quoted)
 
     def fragment(self, heredoc: bool) -> list[Atom]:
         """Lex the whole text as one word body (no metacharacters)."""
@@ -229,8 +323,8 @@ class _Lexer:
         while self.i < self.n:
             ch = self.s[self.i]
             if ch == "`":
-                raise ObfuscationError("backtick_substitution")
-            if ch == "$":
+                out.append(Var("", "$(", (), heredoc, self._backticks()))
+            elif ch == "$":
                 out.extend(self._dollar(heredoc))
             elif ch == "\\" and self.i + 1 < self.n:
                 e = self.s[self.i + 1]
@@ -255,20 +349,25 @@ class _Lexer:
         end = self.s.find("'", self.i)
         if end < 0:
             raise ShellSyntaxError("unterminated_quote_or_escape")
-        out.extend((c, True) for c in self.s[self.i : end])
+        # An empty '' still makes a word: grep $x'' file has an empty pattern.
+        out.extend((c, True) for c in self.s[self.i : end] or ("",))
         self.i = end + 1
 
     def _double(self, out: list[Atom]) -> None:
         s = self.s
+        start = self.i
         while True:
             if self.i >= self.n:
                 raise ShellSyntaxError("unterminated_quote_or_escape")
             ch = s[self.i]
             if ch == '"':
+                if self.i == start:
+                    out.append(("", True))
                 self.i += 1
                 return
             if ch == "`":
-                raise ObfuscationError("backtick_substitution")
+                out.append(Var("", "$(", (), True, self._backticks()))
+                continue
             if ch == "$":
                 out.extend(self._dollar(True))
                 continue
@@ -297,8 +396,8 @@ class _Lexer:
             ch = s[self.i]
             if ch in _META:
                 if ch == "(" and simple and out and _ASSIGN_RE.fullmatch("".join(a[0] for a in out)):  # type: ignore[index]
-                    self._array()
                     out.append((UNKNOWN, True))
+                    out.extend(self._array())
                     simple = False
                     continue
                 break
@@ -320,7 +419,8 @@ class _Lexer:
                 simple = False
                 self._double(out)
             elif ch == "`":
-                raise ObfuscationError("backtick_substitution")
+                simple = False
+                out.append(Var("", "$(", (), False, self._backticks()))
             elif ch == "$":
                 simple = False
                 out.extend(self._dollar(False))
@@ -343,7 +443,9 @@ class _Lexer:
             alts = [[(UNKNOWN, True)]]
         return Word(alternatives=alts, literal=literal, assign=assign)
 
-    def _array(self) -> None:
+    def _array(self) -> list[Atom]:
+        """Read ( ... ) after name=; returns the expansions inside, which the shell performs."""
+        out: list[Atom] = []
         self.i += 1
         while True:
             self._blank(newlines=True)
@@ -351,9 +453,11 @@ class _Lexer:
                 raise ShellSyntaxError("unterminated_array")
             if self.s[self.i] == ")":
                 self.i += 1
-                return
-            if self.word() is None:
+                return out
+            item = self.word()
+            if item is None:
                 raise ShellSyntaxError("bad_array")
+            out.extend(a for atoms in item.alternatives for a in atoms if isinstance(a, Var))
 
     def _blank(self, newlines: bool = False) -> None:
         s = self.s
@@ -368,24 +472,6 @@ class _Lexer:
                 self.i = self.n if end < 0 else end
             else:
                 return
-
-    def _arith_end(self) -> int:
-        """If '((' at self.i closes with an adjacent '))', return the end offset, else -1."""
-        depth = 0
-        j = self.i
-        limit = min(self.n, self.i + 2000)
-        while j < limit:
-            ch = self.s[j]
-            if ch in "'\"\\`\n":
-                return -1
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 1:
-                    return j + 2 if self.s[j + 1 : j + 2] == ")" else -1
-            j += 1
-        return -1
 
     def _heredocs(self) -> None:
         for redir, delim, strip, quoted in self.pending:
@@ -404,7 +490,7 @@ class _Lexer:
             if quoted:
                 redir.here_text = [(c, True) for c in body]
             else:
-                redir.here_text = _Lexer(body, self.depth + 1).fragment(heredoc=True)
+                redir.here_text = self._nested(body).fragment(heredoc=True)
         self.pending.clear()
 
     def _redir(self) -> Redir:
@@ -430,12 +516,19 @@ class _Lexer:
             self.pending.append((redir, delim, op == "<<-", any(c in raw for c in "'\"\\")))
         return redir
 
-    def tokens(self) -> list[tuple[str, Any]]:
+    def closed_program(self) -> Node:
+        """Parse up to the ')' that ends a command substitution."""
+        return self.tokens(closing=True)[0][1]  # type: ignore[no-any-return]
+
+    def tokens(self, closing: bool = False) -> list[tuple[str, Any]]:
         s = self.s
         out: list[tuple[str, Any]] = []
+        depth = tries = 0
         while True:
             self._blank()
             if self.i >= self.n:
+                if closing:
+                    raise ShellSyntaxError("unterminated_substitution")
                 if self.pending:
                     self._heredocs()
                 return out
@@ -450,13 +543,29 @@ class _Lexer:
                 out.append(("redir", self._redir()))
                 continue
             if s.startswith("((", self.i):
-                end = self._arith_end()
-                if end > 0:
-                    if "$(" in s[self.i : end]:
-                        raise ObfuscationError("command_substitution")
-                    out.append(("arith", None))
-                    self.i = end
+                loop = bool(out) and out[-1][0] == "word" and out[-1][1].literal == "for"  # for ((a; b; c))
+                atoms = self._arith(loop)
+                if atoms is not None:
+                    out.append(("arith", Word([[Var("", "$((", tuple(atoms), True)]], None)))
                     continue
+            if closing and ch == ")":
+                # The first ')' after a complete command ends it; 'case x in a)' is not complete.
+                if depth == 0:
+                    tries += 1
+                    if tries > _MAX_CLOSE_TRIES:
+                        raise ShellSyntaxError("nesting_too_deep")
+                    try:
+                        node = _Parser(out).program()
+                    except ShellSyntaxError:
+                        pass
+                    else:
+                        if self.pending:
+                            raise ShellSyntaxError("heredoc_in_substitution")
+                        self.i += 1
+                        return [("program", node)]
+                depth = max(0, depth - 1)
+            elif ch == "(":
+                depth += 1
             if ch in _META:
                 for op in (";;&", "&&", "||", "|&", ";;", ";&", ";|", "|", "&", ";", "(", ")"):
                     if s.startswith(op, self.i):
@@ -469,7 +578,9 @@ class _Lexer:
                 continue
             if self.i < self.n and s[self.i] in "<>" and w.literal is not None:
                 if w.literal.isdigit() or re.fullmatch(r"\{[A-Za-z_]\w*\}", w.literal):
-                    out.append(("redir", self._redir()))
+                    redir = self._redir()
+                    redir.fd = w.literal
+                    out.append(("redir", redir))
                     continue
             out.append(("word", w))
 
@@ -644,7 +755,7 @@ class _Parser:
         kind, val = self.t[self.p]
         if kind == "arith":
             self.p += 1
-            return self._redirs(Node("test"))
+            return self._redirs(Node("test", words=[val]))
         if self._op("("):
             self.p += 1
             body = self.list_(required=True)
@@ -688,12 +799,14 @@ class _Parser:
                     self.p += 1  # coproc NAME compound
             return Node("sub", [self.command()])
         if lit == "[[":
+            words: list[Word] = []
             while not self._kw("]]"):
+                words += self._any_word()
                 self.p += 1
                 if self.p >= len(self.t):
                     raise ShellSyntaxError("unclosed_test")
             self.p += 1
-            return self._redirs(Node("test"))
+            return self._redirs(Node("test", words=words))
         if lit in _CLOSERS or lit == "in":
             raise ShellSyntaxError("unexpected_keyword")
         if kind == "word" and self.t[self.p + 1 : self.p + 2] == [("op", "(")]:
@@ -718,6 +831,10 @@ class _Parser:
         if self._op("("):
             raise ShellSyntaxError("unexpected_parenthesis")
         return node
+
+    def _any_word(self) -> list[Word]:
+        kind, val = self.t[self.p]
+        return [val] if kind in ("word", "arith") else [val.target] if kind == "redir" else []
 
     def _name(self) -> str:
         if self.p >= len(self.t) or self.t[self.p][0] != "word" or self.t[self.p][1].literal is None:
@@ -758,8 +875,9 @@ class _Parser:
     def _for(self) -> Node:
         self.p += 1
         if self.p < len(self.t) and self.t[self.p][0] == "arith":
+            head = self._any_word()
             self.p += 1
-            return self._redirs(Node("for", [None, self._do_group()], name="_"))
+            return self._redirs(Node("for", [None, self._do_group()], name="_", words=head))
         name = self._name()
         words: list[Word] | None = None
         self._skip_nl()
@@ -777,6 +895,7 @@ class _Parser:
         self.p += 1
         if self.p >= len(self.t) or self.t[self.p][0] != "word":
             raise ShellSyntaxError("bad_case")
+        words = self._any_word()
         self.p += 1
         self._skip_nl()
         self._expect_kw("in")
@@ -785,10 +904,11 @@ class _Parser:
             self._skip_nl()
             if self._kw("esac"):
                 self.p += 1
-                return self._redirs(Node("case", bodies))
+                return self._redirs(Node("case", bodies, words=words))
             if self._op("("):
                 self.p += 1
             while self.p < len(self.t) and (self.t[self.p][0] == "word" or self._op("|")):
+                words += self._any_word()
                 self.p += 1
             if not self._op(")"):
                 raise ShellSyntaxError("bad_case")
@@ -804,9 +924,12 @@ def parse_command(command: str) -> Node:
     """Parse a shell command into a syntax tree or raise ``ShellSyntaxError``."""
     if len(command) > MAX_COMMAND_LENGTH:
         raise ShellSyntaxError("command_too_long")
-    if any(c == "\0" or "\ud800" <= c <= "\udfff" or UNKNOWN <= c <= G_BRACKET for c in command):
+    if any(c == "\0" or "\ud800" <= c <= "\udfff" or UNKNOWN <= c <= SAFE for c in command):
         raise ShellSyntaxError("invalid_character")
     try:
-        return _Parser(_Lexer(command).tokens()).program()
+        lexer = _Lexer(command)
+        root = _Parser(lexer.tokens()).program()
+        root.subs = lexer.subs
+        return root
     except RecursionError:
         raise ShellSyntaxError("nesting_too_deep") from None

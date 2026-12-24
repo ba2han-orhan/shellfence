@@ -8,12 +8,16 @@ The worst decision wins; ``ask`` never hides a later ``deny``.
 from __future__ import annotations
 
 import os
+import re
+import shutil
 from dataclasses import dataclass, replace
 from typing import Any, Iterable
 
+from .capture import literal_output, sum_value
 from .model import RANK, Decision, Policy, allow, ask, deny
 from .parser import (
     G_BRACKET,
+    SAFE,
     UNKNOWN,
     Atom,
     Node,
@@ -33,6 +37,22 @@ from .secrets import blocking_findings
 _MAX_WORLDS = 24
 _MAX_COMMANDS = 3000
 _MAX_TEXT_DEPTH = 6
+_NUMBER_RE = re.compile(f"-?[0-9{SAFE}]+")
+# An array index is evaluated even inside a variable's value: x='a[$(cmd)]'; echo $((x)) runs cmd.
+_INDEX_CODE_RE = re.compile(r"\[[^\]]*(?:\$\(|`|\$\{)")
+_ARITH_BUILTINS = frozenset("let unset read printf declare typeset local export readonly test [ getopts mapfile readarray".split())
+# Commands that only print or compare their arguments: no option makes them open a file.
+_ANY_ARGUMENT = frozenset(
+    "echo printf test [ : true false exit return basename dirname sleep kill expr id seq pgrep pkill ps which type set "
+    "export declare typeset local readonly cd pushd popd".split()
+)
+# Options that always take the next word as their value, so that word cannot be an option itself.
+_TAKES_VALUE = {
+    "git": ("-m", "--message", "--author", "--date", "--format", "--since", "--until", "--grep"),
+    "find": ("-name", "-iname", "-path", "-ipath", "-type", "-mtime", "-mmin", "-maxdepth", "-mindepth", "-size"),
+    **dict.fromkeys(("grep", "egrep", "fgrep", "rg", "sed"), ("-e", "--regexp", "--expression")),
+    **dict.fromkeys(("head", "tail"), ("-n", "-c")),
+}
 
 
 @dataclass(frozen=True)
@@ -92,7 +112,11 @@ def _collapse(worlds: Worlds) -> World:
     same_dir = all(w.cwd == first.cwd and w.lcwd == first.lcwd for w in worlds)
     maps = [dict(w.vars) for w in worlds]
     names = {n for m in maps for n in m}
-    merged = {n: (maps[0][n] if all(m.get(n) == maps[0].get(n) for m in maps) else UNKNOWN) for n in names}
+    merged = {}
+    for n in names:
+        values = {m.get(n) for m in maps}
+        numbers = all(v is not None and _NUMBER_RE.fullmatch(v) for v in values)
+        merged[n] = str(maps[0][n]) if len(values) == 1 else SAFE if numbers else UNKNOWN
     return World(
         cwd=first.cwd if same_dir else None,
         lcwd=first.lcwd if same_dir else None,
@@ -114,6 +138,10 @@ class Evaluator(Rules):
         self.trees: dict[tuple[str, tuple[str, ...]], str | None] = {}
         self.tree_changed = False  # directories may have moved since the check started
         self.home = os.path.expanduser("~")
+        self.split = True  # bash splits an unquoted $x into words, zsh does not
+        self.inputs: tuple[Ctx, ...] = (Ctx(),)  # what a command substitution may find on its stdin
+        self.captured: dict[tuple[Any, ...], str] = {}
+        self.seen: set[Node] = set()  # command substitutions that were checked
 
     # -- entry points
 
@@ -139,7 +167,12 @@ class Evaluator(Rules):
             self.note(deny(f"obfuscation.{exc}", "critical", f"Shell obfuscation or dynamic execution blocked ({exc}).", text[:120]))
         except ShellSyntaxError as exc:
             self.note(deny("parser.fail_closed", "high", f"Command could not be safely parsed ({exc}); fail-closed.", text[:120]))
-        return self.exec(tree, worlds, ctx)
+        result = self.exec(tree, worlds, ctx)
+        for node in tree.subs:
+            if node not in self.seen:  # not reached above: check it with nothing known about the state
+                self.seen.add(node)
+                self.exec(node, [World(None, None)], replace(ctx, depth=ctx.depth + 1))
+        return result
 
     def note(self, dec: Decision | None) -> None:
         if dec and RANK[dec.action] > RANK[self.worst.action]:
@@ -148,6 +181,7 @@ class Evaluator(Rules):
                 raise _Stop
 
     def path(self, w: World, text: str, kind: Kind, verb: str, subtree: bool = False) -> None:
+        text = re.sub(f"^{SAFE}+(?=/)", UNKNOWN, text)  # a failed command prints nothing: "$(id -u)/x" is then /x
         self.note(access_decision(text, kind, w.cwd, self.ws, self.pol, subtree=subtree, verb=verb))
 
     def check_secret(self, text: str) -> None:
@@ -158,7 +192,43 @@ class Evaluator(Rules):
 
     # -- word expansion
 
+    def _capture(self, node: Node, w: World) -> str:
+        """Check the command inside $( ) and return what is known about its output."""
+        self.seen.add(node)
+        outputs = set()
+        for ctx in self.inputs:
+            key = (node, w, ctx, len(self.funcs), self.tree_changed)
+            if key not in self.captured:
+                if ctx.depth > 12:
+                    self.note(deny("parser.fail_closed", "high", "Commands nested too deeply; fail-closed."))
+                saved, split = self.inputs, self.split
+                self.split = True
+                self.exec(node, [w], replace(ctx, depth=ctx.depth + 1, env=()))
+                self.captured[key] = literal_output(self, node, w)
+                self.inputs, self.split = saved, split
+            outputs.add(self.captured[key])
+        return outputs.pop() if len(outputs) == 1 else UNKNOWN
+
+    def _arith(self, atoms: Iterable[Atom], w: World) -> str:
+        """The value of $(( )): exact when all numbers are known, otherwise some number."""
+        text = "".join(self._lookup(w, a) if isinstance(a, Var) else a[0] for a in atoms)
+
+        def value(m: re.Match[str]) -> str:
+            known = w.get(m.group(0))
+            return SAFE if known is None else f"({known})" if known.strip() else "0"
+
+        text = re.sub(r"(?<![\w#])[A-Za-z_]\w*", value, text)
+        if UNKNOWN in text or _INDEX_CODE_RE.search(text):
+            self.note(ask("obfuscation.arithmetic_value", "medium", "Arithmetic on a value that cannot be checked can run commands.", text.replace(UNKNOWN, "$?")))
+        return sum_value(text)
+
     def _lookup(self, w: World, var: Var) -> str:
+        if var.op == "$(":
+            return self._capture(var.node, w)
+        if var.op == "$((":
+            return self._arith(var.alt, w)
+        if var.op == "#":
+            return SAFE
         value = w.get(var.name)
         if value is None:
             if var.name == "HOME":
@@ -223,6 +293,13 @@ class Evaluator(Rules):
                 have = True
             if not atoms:
                 have = True  # '' or ""
+            if word.assign and word.assign[3][:1] == [("~", False)] and len(word.alternatives) == 1:
+                head, used = self._tilde(word.assign[3], w)  # bash also expands dd of=~/x
+                k = len(atoms) - len(word.assign[3])
+                cur.extend(a[0] for a in atoms[:k])
+                cur.append(head)
+                k += used
+                have = True
             for a in atoms[k:]:
                 if not isinstance(a, Var):
                     cur.append(a[0] if a[1] else activate_globs(a[0]))
@@ -232,6 +309,10 @@ class Evaluator(Rules):
                 if a.quoted:
                     cur.append(value)
                     have = True
+                    continue
+                if not self.split and a.op != "$(":
+                    cur.append(value)
+                    have = have or bool(value)
                     continue
                 pieces = activate_globs(value).split()
                 if not pieces:
@@ -261,6 +342,33 @@ class Evaluator(Rules):
                     w = w.set(a.name, self._lookup(w, a))
         return w
 
+    def _hidden_options(self, words: list[Word], w: World) -> bool:
+        """Can an unknown value add options or extra words to this command?"""
+        exe = ""
+        before = ""
+        ended = False
+        for word in words:
+            splits = any(
+                isinstance(a, Var) and (not a.quoted or a.name in ("@", "*")) and UNKNOWN in self._lookup(w, a)
+                for atoms in word.alternatives
+                for a in atoms
+            )
+            for text in self.fields(word, w):
+                if not exe:
+                    exe = plain(text).rsplit("/", 1)[-1]
+                    if exe in _ANY_ARGUMENT or (text in self.funcs and not self.is_program(text)):
+                        return False
+                    continue
+                if UNKNOWN in text:
+                    if splits:
+                        return True
+                    leading = text.startswith(UNKNOWN) or (text.startswith("-") and "=" not in text.split(UNKNOWN)[0])
+                    if leading and not ended and before not in _TAKES_VALUE.get(exe, ()):
+                        return True
+                ended = ended or text == "--"
+                before = text
+        return False
+
     # -- statements; each returns (states after success, states after failure)
 
     def exec(self, node: Node, worlds: Worlds, ctx: Ctx) -> tuple[Worlds, Worlds]:
@@ -280,6 +388,10 @@ class Evaluator(Rules):
             return _merge(ok), _merge(bad)
 
         for w in worlds:
+            self.inputs = (replace(ctx, env=()),)
+            for word in node.words:
+                for text in self.fields(word, w):
+                    self.check_index(text)
             ctx = self._redirs(node.redirs, w, ctx)
         both: Worlds
         if node.kind == "test":
@@ -376,6 +488,7 @@ class Evaluator(Rules):
         words, body = node.parts
         starts: Worlds = []
         for w in worlds:
+            self.inputs = (replace(ctx, env=()),)
             items = [UNKNOWN] if words is None else [f for word in words for f in self.fields(word, w)]
             if len(items) > _MAX_WORLDS:
                 for item in items[: _MAX_WORLDS * 4]:
@@ -430,6 +543,14 @@ class Evaluator(Rules):
                     self.path(w, target, "write", "Output redirection")
         return ctx
 
+    def check_index(self, text: str) -> None:
+        if _INDEX_CODE_RE.search(text):
+            self.note(ask("obfuscation.arithmetic_value", "high", "A command hidden in an array index can run during arithmetic.", plain(text)))
+
+    def is_program(self, name: str) -> bool:
+        """A function with this name may exist only in a subshell, so the program can still run."""
+        return self.is_known_command(name) or shutil.which(name) is not None
+
     def spend(self) -> None:
         self.budget -= 1
         if self.budget < 0:
@@ -437,7 +558,10 @@ class Evaluator(Rules):
 
     def _simple(self, node: Node, w: World, ctx: Ctx) -> tuple[Worlds, Worlds]:
         self.spend()
+        before = replace(ctx, env=())
+        self.inputs = (before,)
         ctx = self._redirs(node.redirs, w, ctx)
+        self.inputs = tuple(dict.fromkeys((before, replace(ctx, env=()))))
         env: dict[str, str] = {}
         words: list[Word] = list(node.parts)
         after = w
@@ -446,6 +570,7 @@ class Evaluator(Rules):
             value = self._text(atoms, after)
             if append:
                 value = (after.get(name) or UNKNOWN) + value
+            self.check_index(value)
             env[name] = value
             after = after.set(name, UNKNOWN if subscripted else value)
         for name, value in env.items():
@@ -460,7 +585,20 @@ class Evaluator(Rules):
                 after = self._store_defaults(atoms, after)
         if not argv:
             return [after], [after]
-        return self.command(argv, w, replace(ctx, env=tuple(env.items())), env)
+        if any(UNKNOWN in a for a in argv[1:]) and self._hidden_options(words, w):
+            self.note(ask("obfuscation.dynamic_arguments", "medium", "An unknown value could add options or files to this command.", " ".join(map(plain, argv)).replace(UNKNOWN, "$?")))
+        if argv[0] in _ARITH_BUILTINS:
+            for text in argv[1:]:
+                self.check_index(text)
+        ctx = replace(ctx, env=tuple(env.items()))
+        ok, bad = self.command(argv, w, ctx, env)
+        self.split = False
+        whole = [f for word in words for f in self.fields(word, w)]
+        self.split = True
+        if whole and len(whole) != len(argv):
+            o, f = self.command(whole, w, ctx, env)
+            ok, bad = ok + o, bad + f
+        return ok, bad
 
 
 __all__: list[Any] = ["Evaluator", "World", "Ctx"]

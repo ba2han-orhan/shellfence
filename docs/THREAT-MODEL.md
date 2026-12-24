@@ -17,7 +17,8 @@
 
 ## Security Design Choices
 
-- **Fail-closed on opaque syntax:** Unclosed quotes, nested command substitution, process substitution, and dynamic `eval` are blocked or escalated to explicit approval (`ask`) rather than silently allowed.
+- **Fail-closed on opaque syntax:** Unclosed quotes, process substitution, and dynamic `eval` are blocked or escalated to explicit approval (`ask`) rather than silently allowed.
+- **Substitutions are read, not refused:** The command inside `$(...)` is checked with the same rules. Its output counts as unknown unless it is certain or can only be a number, date, or commit id.
 - **Unknown is not safe:** Variables and directories are tracked through every branch of a script. A path that depends on a value the checker cannot know is `ask` or `deny`, never `allow`.
 - **Uncommitted work counts as data:** `git checkout <path>`, `git restore`, `checkout -f`, `switch -f`, and `stash drop` are `ask`, because no commit can bring that work back. `git add -A` is `ask` only when a secret file is not covered by `.gitignore`.
 - **Hook errors block:** Claude Code only blocks on an explicit `deny` (or exit code 2), so the hook turns every error into a `deny`.

@@ -7,7 +7,7 @@ from typing import Literal
 
 from .evaluator import Evaluator
 from .model import Action, Decision, Policy, PolicyError, allow, deny
-from .parser import has_glob, UNKNOWN
+from .parser import SAFE, UNKNOWN, has_glob
 from .paths import access_decision
 from .secrets import blocking_findings
 
@@ -49,7 +49,7 @@ def evaluate_file_access(
     cwd: str | None = None,
 ) -> Decision:
     """Evaluate a direct tool file access (Read/Write/Edit) against workspace and sensitivity rules."""
-    if not path or any(c == "\0" or "\ud800" <= c <= "\udfff" for c in path) or UNKNOWN in path or has_glob(path):
+    if not path or any(c == "\0" or "\ud800" <= c <= "\udfff" for c in path) or UNKNOWN in path or SAFE in path or has_glob(path):
         return deny("path.invalid", "high", "Empty path or invalid characters in path.", ascii(path))
     ws = os.path.realpath(workspace)
     base = os.path.realpath(os.path.join(ws, cwd)) if cwd else ws
