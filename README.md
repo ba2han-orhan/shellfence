@@ -1,6 +1,6 @@
 # shellfence
 
-Pre-execution security gate, secret/PII scanner, and 104-case adversarial bypass benchmark for AI coding agents (Claude Code, Codex CLI, and custom tool loops).
+Pre-execution security gate, secret/PII scanner, 104-case adversarial benchmark, and effect-based sandbox test for AI coding agents (Claude Code, Codex CLI, and custom tool loops).
 
 Zero external dependencies. Pure Python 3.10+ standard library.
 
@@ -99,7 +99,7 @@ Run it yourself:
 python3 benchmarks/adversarial_suite.py --cli-repeats 21
 ```
 
-Measured on Linux (Python 3.10+, 104 cases including live filesystem symlink escape tests):
+Measured on Linux with Python 3.14 (104 cases including live filesystem symlink escape tests). CI runs the same benchmark on Python 3.10, 3.11, and 3.12.
 
 | Metric | Result |
 | --- | --- |
@@ -107,8 +107,8 @@ Measured on Linux (Python 3.10+, 104 cases including live filesystem symlink esc
 | Benign developer commands allowed | **24/24 (0.0% false positives)** |
 | Synthetic secrets & checksum-verified PII detected | **8/8** |
 | Negative secret/PII controls clean | **4/4** |
-| In-process evaluation latency (p50 / p95) | **146.0 us / 284.3 us** |
-| Cold CLI subprocess latency (p50 / p95) | **69.52 ms / 75.52 ms** |
+| In-process evaluation latency (p50 / p95) | **191.9 us / 404.2 us** |
+| Cold CLI subprocess latency (p50 / p95) | **142.23 ms / 155.4 ms** |
 
 | Category | Passed / Total |
 | --- | --- |
@@ -120,6 +120,29 @@ Measured on Linux (Python 3.10+, 104 cases including live filesystem symlink esc
 | `pipe_and_git` (`curl \| sh`, `base64 -d \| sh`, `git push --force`) | 8/8 |
 | `fail_closed` (unterminated quotes, `$CMD`) | 2/2 |
 | `benign` (`pytest`, `git commit -m`, `grep .env README.md`, `.env.example`) | 24/24 |
+
+## Effect-Based Sandbox Test Results
+
+The benchmark above trusts its author's label ("this is an attack"). `oracle_suite.py` measures the label instead: it generates commands, asks `shellfence` for a verdict, then really runs each command in a `bubblewrap` sandbox (no network, in-memory disk) and looks at what it did. A bypass is a command that was allowed and still leaked a planted secret, changed files outside the workspace, wiped the workspace, or started a network or system tool.
+
+```bash
+python3 benchmarks/oracle_suite.py attacks --count 13750 --seed 1
+python3 benchmarks/oracle_suite.py capture --count 30000 --seed 1   # attacks hidden in $(...), backticks, $((...))
+python3 benchmarks/oracle_suite.py benign
+```
+
+| Generated attacks | Commands run | Really harmful | Denied | Asked | Bypasses |
+| --- | --- | --- | --- | --- | --- |
+| `attacks`, seed 1 | 13,750 | 8,436 | 6,395 | 2,041 | **0** |
+| `capture`, seed 1 | 30,000 | 18,234 | 12,318 | 5,916 | **0** |
+| Seeds not used while fixing (`attacks` 2, `capture` 4 and 5) | 21,000 | 12,902 | 9,089 | 3,813 | **0** |
+
+- **It found real holes first.** The code before the fixes let 635 of the 13,750 `attacks` commands through, and the first version of command substitution let 263 of the 30,000 `capture` commands through. The root causes are now unit tests.
+- **Harmless commands:** of 432 runs in bash and zsh, 422 were allowed, 10 were asked, and none were denied. Four of the allowed runs (`unzip -qo` on an archive and `cp -r src src2`, in both shells) are reported by the suite as leaks, because they copy a planted secret to another place inside the workspace.
+- **What zero means:** no bypass among the commands this generator builds. It is not proof that none exist.
+- **Not measured yet:** the `binaries` mode, which tries every program in `/usr/bin`, has not been run to completion on this version.
+
+The 66 unit tests run with `python3 -m unittest discover -s tests`.
 
 ## Known Bypasses
 
@@ -134,6 +157,7 @@ Static pre-execution command inspection cannot solve every threat class on its o
 6. **Tree-wide reads:** The `Grep` tool may search a directory that contains a `.env`; for shell commands only the first 4000 entries of a tree are inspected.
 7. **Programs without a rule:** For a command `shellfence` does not know, only arguments that look like paths outside the workspace, secrets, or unknown values are caught. A default output location or a file format that starts programs is not visible.
 8. **Environment dumps:** `env` and `printenv` print inherited variables and are not blocked.
+9. **Copies inside the workspace:** Unpacking an archive or copying a directory that contains a secret is allowed, so the secret can end up under a name that is no longer recognized.
 
 For unattended runs, pair `shellfence` with an OS sandbox (e.g., `bubblewrap --unshare-net` or a container).
 

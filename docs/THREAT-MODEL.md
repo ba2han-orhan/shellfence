@@ -1,6 +1,6 @@
 # Threat Model and Known Boundaries
 
-`shellfence` is a **pre-execution policy gate** and **adversarial test harness** for AI coding agents (Claude Code, Codex CLI, and custom tool loops). It is designed as a fast (<10 ms) defense-in-depth layer, **not** as a substitute for kernel-level isolation (containers, `bubblewrap`, Landlock, or VMs).
+`shellfence` is a **pre-execution policy gate** and **adversarial test harness** for AI coding agents (Claude Code, Codex CLI, and custom tool loops). It is designed as a fast defense-in-depth layer (well under 1 ms for a typical command, about 0.15 s including Python startup), **not** as a substitute for kernel-level isolation (containers, `bubblewrap`, Landlock, or VMs).
 
 ## Protected Assets
 
