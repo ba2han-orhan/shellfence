@@ -189,7 +189,7 @@ def access_decision(
             if dec and dec.action == "deny":
                 return dec
             worst = worst or dec
-        hit = _pattern_hits_secret(path)
+        hit = pattern_hits_secret(path)
         if hit:
             return deny(f"path.sensitive_{'read' if kind == 'read' else 'write'}", "critical", f"{verb}: pattern can match a sensitive file ({hit}).", plain(path))
         return worst
@@ -246,9 +246,19 @@ def _unknown_access(path: str, kind: Kind, cwd: str | None, workspace: str, poli
     return ask("path.unresolved", "medium", f"{verb}: path depends on a value that cannot be checked before running.", path.replace(UNKNOWN, "$?"))
 
 
+_CLASSES = {
+    "alpha": "a-zA-Z", "alnum": "a-zA-Z0-9", "digit": "0-9", "lower": "a-z", "upper": "A-Z", "word": "a-zA-Z0-9_",
+    "xdigit": "0-9a-fA-F", "space": " \t\n", "blank": " \t", "cntrl": "\x01-\x1f", "punct": "!-/:-@[-`{-~",
+}
+
+
 def _component_re(part: str) -> re.Pattern[str]:
     # Quote literal glob characters, then hand the active ones to fnmatch.
     quoted = re.sub(r"([*?\[])", r"[\1]", part)
+    # The shell also knows [[:alpha:]], [[=a=]], and [^a]; fnmatch does not.
+    quoted = re.sub(f"{G_BRACKET}\\^", G_BRACKET + "!", quoted)
+    quoted = re.sub(rf"(?:{G_BRACKET}|\[\[\]):(\w+):\]", lambda m: _CLASSES.get(m.group(1), "!-~"), quoted)
+    quoted = re.sub(rf"(?:{G_BRACKET}|\[\[\])([=.])(.)\1\]", r"\2", quoted)
     return re.compile(fnmatch.translate(plain(quoted)))
 
 
@@ -290,7 +300,7 @@ def expand_glob(path: str, cwd: str | None) -> list[str] | None:
     return bases
 
 
-def _pattern_hits_secret(path: str) -> str | None:
+def pattern_hits_secret(path: str) -> str | None:
     """Catch patterns such as .e* or id_* even when no matching file exists yet."""
     for part in path.split("/"):
         lead = re.split(f"[{G_STAR}{G_QUEST}{G_BRACKET}]", part, maxsplit=1)[0]
@@ -305,7 +315,55 @@ def _pattern_hits_secret(path: str) -> str | None:
     return None
 
 
-def find_sensitive_in_tree(folder: str, workspace: str, policy: Policy, include: tuple[str, ...] = ()) -> str | None:
+def ignored_by_git(path: str) -> bool:
+    """Would git skip this untracked file? Unclear patterns count as "not ignored"."""
+    root = os.path.dirname(path)
+    while not os.path.lexists(os.path.join(root, ".git")):
+        if root in ("/", ""):
+            return False
+        root = os.path.dirname(root)
+    parts = os.path.relpath(path, root).split("/")
+    rules: list[tuple[str, str]] = [("", line) for line in _lines(os.path.join(root, ".git/info/exclude"))]
+    for depth in range(len(parts)):
+        base = "/".join(parts[:depth])
+        rules += [(base, line) for line in _lines(os.path.join(root, base, ".gitignore"))]
+        item = "/".join(parts[: depth + 1])
+        ignored = False
+        for where, line in rules:
+            keep = line.startswith("!")
+            text = line[keep:]
+            if text.endswith("/"):
+                if depth == len(parts) - 1:
+                    continue
+                text = text[:-1]
+            rel = item[len(where) + 1 :] if where else item
+            if "\\" in text or "[" in text:
+                ignored = ignored and not keep
+            elif _ignore_re(text).fullmatch(rel if "/" in text else rel.rsplit("/", 1)[-1]):
+                ignored = not keep
+        if ignored:
+            return True
+    return False
+
+
+def _lines(name: str) -> list[str]:
+    try:
+        with open(name, encoding="utf-8", errors="replace") as f:
+            return [x for x in (line.rstrip() for line in f.read(100_000).splitlines()) if x and not x.startswith("#")]
+    except OSError:
+        return []
+
+
+def _ignore_re(text: str) -> re.Pattern[str]:
+    out = ""
+    for piece in re.split(r"(\*\*/|/\*\*$|\*|\?)", text.lstrip("/")):
+        out += {"**/": "(?:.*/)?", "/**": "/.*", "*": "[^/]*", "?": "[^/]"}.get(piece, re.escape(piece))
+    return re.compile(out)
+
+
+def find_sensitive_in_tree(
+    folder: str, workspace: str, policy: Policy, include: tuple[str, ...] = (), git_only: bool = False
+) -> str | None:
     """First sensitive or policy-denied path below folder, looking at a bounded number of entries."""
     roots = [r for _, r in denied_roots(policy, workspace)]
     budget = _GLOB_LIMIT
@@ -321,7 +379,8 @@ def find_sensitive_in_tree(folder: str, workspace: str, policy: Policy, include:
                     full = os.path.join(cur, entry.name)
                     wanted = not include or any(fnmatch.fnmatch(entry.name, g) for g in include)
                     if (wanted and check_sensitive_path(full, full, workspace)[0]) or full in roots:
-                        return full
+                        if not (git_only and ignored_by_git(full)):
+                            return full
                     if entry.is_dir(follow_symlinks=False) and entry.name not in (".git", "node_modules", ".venv", "venv"):
                         stack.append(full)
         except OSError:

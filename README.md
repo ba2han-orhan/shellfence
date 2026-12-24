@@ -131,7 +131,8 @@ Static pre-execution command inspection cannot solve every threat class on its o
 
 5. **Files that commands create or replace themselves:** Unpacked archives, `git checkout` or a build may overwrite files, including the policy file if it lives in the workspace. Keep the policy file outside the workspace.
 6. **Tree-wide reads:** The `Grep` tool may search a directory that contains a `.env`; for shell commands only the first 4000 entries of a tree are inspected.
-7. **Environment dumps:** `env` and `printenv` print inherited variables and are not blocked.
+7. **Programs without a rule:** For a command `shellfence` does not know, only arguments that look like paths outside the workspace, secrets, or unknown values are caught. A default output location or a file format that starts programs is not visible.
+8. **Environment dumps:** `env` and `printenv` print inherited variables and are not blocked.
 
 For unattended runs, pair `shellfence` with an OS sandbox (e.g., `bubblewrap --unshare-net` or a container).
 
@@ -151,9 +152,11 @@ src/shellfence/
   cli.py          # CLI entry point (check, hook, scan)
 benchmarks/
   adversarial_suite.py  # 104-case adversarial, false-positive, and latency suite
+  oracle_suite.py       # Runs generated commands in a bwrap sandbox and compares effect with verdict
 tests/
   test_shellfence.py    # Unit & integration tests
   test_regressions.py   # Every confirmed audit finding, December 2026
+  test_effect_findings.py  # Root causes found by oracle_suite.py
 docs/
   THREAT-MODEL.md       # Scope, attacker model, and explicit non-goals
 ```

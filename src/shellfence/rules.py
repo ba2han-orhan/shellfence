@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any, Iterable
 
 from .interpreters import DANGER_RE, awk_risk, javascript_is_harmless, python_is_harmless, sed_script_files
 from .model import ask, deny
-from .parser import UNKNOWN, has_glob, plain
-from .paths import check_sensitive_path, find_sensitive_in_tree, is_within_workspace, normalize
+from .parser import UNKNOWN, activate_globs, has_glob, plain
+from .paths import check_sensitive_path, find_sensitive_in_tree, is_within_workspace, normalize, pattern_hits_secret
 
 if TYPE_CHECKING:
     from .evaluator import Ctx, World
@@ -77,7 +77,7 @@ _LOADER_ENV = frozenset(
     "LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH BASH_ENV ENV PROMPT_COMMAND PS4 SHELLOPTS "
     "BASHOPTS ZDOTDIR PATH PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONINSPECT PYTHONBREAKPOINT NODE_OPTIONS NODE_PATH PERL5OPT "
     "PERL5LIB PERL5DB RUBYOPT RUBYLIB JAVA_TOOL_OPTIONS _JAVA_OPTIONS LESSOPEN LESSCLOSE GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS "
-    "SSH_ASKPASS GIT_EXEC_PATH GIT_EXTERNAL_DIFF GIT_PROXY_COMMAND GIT_TEMPLATE_DIR RUSTC_WRAPPER".split()
+    "SSH_ASKPASS GIT_EXEC_PATH GIT_EXTERNAL_DIFF GIT_PROXY_COMMAND GIT_TEMPLATE_DIR RUSTC_WRAPPER MAKEFILES".split()
 )
 _PAGER_ENV = frozenset("PAGER GIT_PAGER MANPAGER EDITOR VISUAL GIT_EDITOR GIT_SEQUENCE_EDITOR BROWSER SYSTEMD_PAGER".split())
 _PLAIN_PAGERS = frozenset(("", "cat", "less", "more", "true", ":", "vi", "vim", "nvim", "nano"))
@@ -87,6 +87,52 @@ _GIT_EXEC_CONFIG_RE = re.compile(
     r"|core\.(?:sshcommand|fsmonitor|hookspath|pager|editor|askpass|gitproxy|worktree|attributesfile)"
     r"|(?:uploadpack|remote|protocol|submodule)\..*(?:hook|uploadpack|receivepack|allow|update|proxy)",
     re.I,
+)
+# Environment variables that decide where a program writes.
+_WRITE_ENV_RE = re.compile(r"TMPDIR|TMP|TEMP|HISTFILE|LESSHISTFILE|SQLITE_HISTORY|PYTHONPYCACHEPREFIX|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_TRACE\w*")
+# Long options whose value is text, a pattern, or a name, never a file that is opened.
+_TEXT_OPTIONS = frozenset(
+    "exclude include include-dir exclude-dir glob iglob regexp grep author committer message format pretty date since until after before "
+    "label color colour header user-agent referer url request data-raw form-string sort delimiter field-separator output-delimiter "
+    "separator transform xform strip-components owner group mode chown chmod prefix suffix replace expression type trailer fixup squash "
+    "contains no-contains points-at branches tags remotes line-prefix src-prefix dst-prefix word-diff-regex ignore-matching-lines ignore "
+    "hide arg argjson time-style from map-path-prefix filter user password proxy".split()
+)
+# git subcommand -> (short options with a value, files read, files written, long options with other values)
+_GIT_DIFF = ("SGLl", "", "output", "format pretty grep author committer since until after before date line-prefix src-prefix dst-prefix")
+_GIT_FILES: dict[str, tuple[str, str, str, str]] = {
+    "commit": ("mFCct", "F file t template pathspec-from-file", "", "message author date fixup squash reuse-message reedit-message trailer cleanup"),
+    "tag": ("mFu", "F file", "", "message local-user cleanup sort format points-at contains no-contains merged no-merged trailer"),
+    "notes": ("mFCc", "F file", "", "message reuse-message reedit-message ref"),
+    "merge": ("mFsX", "F file", "", "message strategy strategy-option into-name cleanup"),
+    "archive": ("o", "add-file", "o output", "format prefix remote exec add-virtual-file mtime"),
+    "blame": ("LS", "S contents ignore-revs-file", "", "date"),
+    "annotate": ("LS", "S contents ignore-revs-file", "", "date"),
+    "grep": ("efmABC", "f", "", "max-depth threads max-count context after-context before-context"),
+    "fast-export": ("", "import-marks import-marks-if-exists", "export-marks", "signed-tags tag-of-filtered-object refspec"),
+    "fast-import": ("", "import-marks import-marks-if-exists", "export-marks export-pack-edges", "date-format"),
+    "credential-store": ("", "", "file", ""),
+    "init": ("b", "template", "separate-git-dir", "initial-branch object-format shared ref-format"),
+    "clone": ("obcuj", "template reference reference-if-able", "separate-git-dir", "origin branch config upload-pack depth jobs filter"),
+    "worktree": ("bB", "", "", "reason orphan expire"),
+    "apply": ("pC", "", "build-fake-ancestor", "directory exclude include whitespace"),
+    "read-tree": ("", "exclude-per-directory", "index-output", "prefix"),
+    "add": ("", "pathspec-from-file", "", "chmod"),
+    "rm": ("", "pathspec-from-file", "", ""),
+    "stash": ("m", "pathspec-from-file", "", "message"),
+    "checkout": ("bB", "pathspec-from-file", "", "orphan conflict"),
+    "switch": ("cC", "", "", "orphan create force-create conflict"),
+    "restore": ("s", "pathspec-from-file", "", "source conflict"),
+    "reset": ("", "pathspec-from-file", "", ""),
+    "bundle": ("", "", "", "version filter"),
+    "config": ("f", "blob", "", "file type default value comment"),
+    "hash-object": ("t", "", "", "path"),
+    "format-patch": ("ovSGLl", "signature-file", "o output output-directory", "subject-prefix start-number signature suffix in-reply-to to cc base"),
+    **{name: _GIT_DIFF for name in "diff log show whatchanged diff-tree diff-index diff-files range-diff".split()},
+}
+_SQLITE_SAFE_DOT = frozenset(
+    ".tables .schema .fullschema .mode .headers .header .dump .indexes .indices .databases .show .width .separator .nullvalue .timer "
+    ".stats .help .quit .exit .changes .bail .echo .explain .eqp .print .prompt .limit .timeout .version .dbinfo .dbtotxt .sha3sum".split()
 )
 
 # wrapper -> (options with a value, options without, operands before the command)
@@ -131,9 +177,22 @@ _WRAPPERS: dict[str, tuple[frozenset[str], frozenset[str], int]] = {
         "npx": ("-p --package", "-y --yes --no-install -q --quiet", 0),
         "bunx": ("", "--bun", 0),
         "runuser": ("-u -g -G --user --group", "", 0),
+        "setpriv": (
+            "--ruid --euid --rgid --egid --reuid --regid --groups --inh-caps --ambient-caps --bounding-set --securebits --pdeathsig "
+            "--ptracer --selinux-label --apparmor-profile --landlock-access --landlock-rule --seccomp-filter",
+            "--nnp --no-new-privs --clear-groups --keep-groups --init-groups --reset-env --dump -d", 0),
+        "uclampset": ("-m -M -p --pid", "-a -s -R -v --all-tasks --system --reset-on-fork --verbose", 0),
+        "choom": ("-n -p --adjust --pid", "", 0),
         "parallel": ("-j --jobs -a --arg-file --colsep -N", "-k --keep-order -X -m --dry-run --bar", 0),
     }.items()
 }
+# Also start another program, with options that are not listed here: every position is checked.
+_LOOSE_WRAPPERS = frozenset(
+    "runcon eatmydata firejail dbus-run-session dbus-launch start-stop-daemon cpulimit catchsegv valgrind perf faketime unbuffer rlwrap "
+    "hyperfine bwrap proot tini dumb-init numactl schedtool fakeroot fakechroot xvfb-run coresched systemd-inhibit systemd-nspawn run0 "
+    "chpst softlimit cgexec aa-exec capsh gamemoderun prime-run torify sshpass entr pidwait expect".split()
+)
+_LOADER_RE = re.compile(r"ld(?:-linux[\w.-]*|-musl[\w.-]*)?\.so(?:\.\d+)*")
 _ENVIRONMENT_RUNNERS = frozenset("uv poetry pipenv pdm hatch rye".split())
 _REMOTE_RE = re.compile(r"(?:[^/\s]+@)?[^/\s:]+::?.*|rsync://.*")
 Opts = list[tuple[str, "str | None"]]
@@ -225,7 +284,7 @@ class Rules:
             or bool(_NET_DENY_RE.fullmatch(name))
         )
 
-    def check_env(self, name: str, value: str, alone: bool = False) -> None:
+    def check_env(self, name: str, value: str, w: "World", alone: bool = False) -> None:
         upper = name.upper()
         shown = f"{name}={plain(value).replace(UNKNOWN, '$?')}"
         if name == "IFS" and alone:
@@ -233,10 +292,18 @@ class Rules:
         risky = upper in _LOADER_ENV or upper.startswith("BASH_FUNC_")
         risky |= upper in _PAGER_ENV and value not in _PLAIN_PAGERS
         risky |= upper.startswith("GIT_CONFIG") and value not in ("/dev/null", "1", "0")
-        risky |= upper == "NPM_CONFIG_SCRIPT_SHELL"
+        risky |= upper == "NPM_CONFIG_SCRIPT_SHELL" or (upper in ("MAKEFLAGS", "GNUMAKEFLAGS") and "eval" in value.lower())
         risky |= upper in ("GIT_DIR", "GIT_WORK_TREE") and value.startswith(("/", "..", UNKNOWN))
         if risky:
             self.note(deny("obfuscation.dangerous_env", "critical", f"Environment override can run other code ({name}).", shown))
+        if _WRITE_ENV_RE.fullmatch(name) and value not in ("", "0", "1", "2", "true", "false", "/dev/null"):
+            self._write_unless_temp(w, value, name)
+
+    def _write_unless_temp(self, w: "World", folder: str, verb: str) -> None:
+        """New files in the system's temporary directory are normal; anywhere else outside is not."""
+        real = "" if UNKNOWN in folder or has_glob(folder) else os.path.realpath(os.path.join(w.cwd or "/_", folder))
+        if real not in ("/tmp", "/var/tmp", "/dev/shm") and not real.startswith(("/tmp/", "/var/tmp/")):
+            self.path(w, folder, "write", verb)
 
     # -- dispatch
 
@@ -266,6 +333,9 @@ class Rules:
             self.note(deny("exec.dynamic_shell", "critical", f"Dynamic execution via {exe} is blocked.", raw))
         if exe in ("export", "declare", "typeset", "readonly", "local"):
             return self._declare(exe, args, w)
+        if exe in ("mapfile", "readarray"):
+            for text in _values(split_options(args, "dnOsuCc")[0], "C"):
+                self.run_text(text, [w], replace(ctx, depth=ctx.depth + 1))
         if exe in ("read", "mapfile", "readarray", "getopts", "unset", "let", "printf") and args:
             names = args if exe != "printf" else (args[1:2] if args[0] == "-v" else [])
             for a in names:
@@ -273,7 +343,7 @@ class Rules:
                 if m:
                     w = w.set(m.group(0), UNKNOWN)
             return [w], [w]
-        if exe in ("shopt", "setopt") and any("dot" in a for a in args):
+        if exe in ("shopt", "setopt") and any("dot" in a or "extended" in a.lower() for a in args):
             self.note(ask("obfuscation.glob_options", "medium", "Pattern matching options hide which files are used.", raw))
         if (exe == "hash" and "-p" in args) or (exe == "enable" and "-f" in args):
             self.note(ask("exec.command_redefined", "high", f"{exe} changes which program a name runs.", raw))
@@ -353,14 +423,18 @@ class Rules:
     def _declare(self, exe: str, args: list[str], w: "World") -> tuple[list["World"], list["World"]]:
         if any(re.fullmatch(r"-[A-Za-z]*n[A-Za-z]*", a) for a in args) and exe != "export":
             self.note(ask("obfuscation.nameref", "medium", "Name references hide which variable is used.", " ".join(args)))
+        exports = exe == "export" or any(re.fullmatch(r"-[A-Za-z]*x[A-Za-z]*", a) for a in args)
         for a in args:
             m = re.match(r"([A-Za-z_]\w*)(\+?)=", a)
             if m:
                 value = a[m.end() :]
-                self.check_env(m.group(1), value, alone=True)
+                self.check_env(m.group(1), value, w, alone=True)
                 w = w.set(m.group(1), UNKNOWN if m.group(2) else plain(value))
             elif UNKNOWN in a and not a.startswith("-"):
                 self.note(ask("obfuscation.dynamic_assignment", "medium", "The variable being set cannot be determined.", exe))
+            name = m.group(1) if m else a
+            if exports and re.fullmatch(r"[A-Za-z_]\w*", name):
+                w = w.export(name)
         return [w], [w]
 
     # -- wrappers
@@ -377,16 +451,17 @@ class Rules:
         if exe == "xargs":
             self._xargs(args, w, ctx, raw)
             return here
-        if exe == "su":
-            opts, _ = split_options(args, "cgGsw", ("command", "shell", "group", "supp-group"))
-            for text in _values(opts, "c", "command"):
-                self.run_text(text, [w], deeper)
+        new_shell = w.child(ctx.env)
+        if exe in ("su", "sg"):
+            opts, pos = split_options(args, "cgGsw", ("command", "shell", "group", "supp-group"))
+            for text in _values(opts, "c", "command") + (pos[1:] if exe == "sg" else []):
+                self.run_text(text, [new_shell], deeper)
             self.note(ask("exec.switch_user", "high", "Switching user requires approval.", raw))
             return here
         if exe == "script":
             opts, pos = split_options(args, "cIOBTmEo", ("command", "log-in", "log-out", "log-io", "log-timing"))
             for text in _values(opts, "c", "command"):
-                self.run_text(text, [w], deeper)
+                self.run_text(text, [new_shell], deeper)
             for p in pos + _values(opts, "I", "O", "B", "T"):
                 self.path(w, p, "write", exe)
             return here
@@ -399,6 +474,14 @@ class Rules:
             return here
         if exe in ("bundle", "mise", "direnv", "npm", "pnpm", "yarn") and args[:1] in (["exec"], ["x"], ["dlx"]):
             self._try_all(args[1:], w, ctx, only_unknown_flags=True)
+            return here
+        if exe == "jobs" and args[:1] == ["-x"]:
+            self._sub(args[1:], w, ctx)
+            return here
+        if exe in _LOOSE_WRAPPERS or _LOADER_RE.fullmatch(exe):
+            if any(c.isspace() for a in args for c in a):
+                self.note(ask("exec.wrapped_text", "high", f"{exe} can run commands from its arguments.", raw))
+            self._try_all(args, w, ctx)
             return here
         if exe not in _WRAPPERS:
             return None
@@ -414,7 +497,7 @@ class Rules:
                 i += 1
                 break
             if exe == "sudo" and re.match(r"[A-Za-z_]\w*=", tok):
-                self.check_env(*tok.split("=", 1))
+                self.check_env(*tok.split("=", 1), w)
                 i += 1
                 continue
             if not tok.startswith("-") or tok == "-":
@@ -439,10 +522,13 @@ class Rules:
             if args[i : i + 1] and not args[i].isdigit():
                 self.path(w, args[i], "write", exe)
             if rest and rest[0] in ("-c", "--command"):
-                self.run_text(" ".join(rest[1:]), [w], deeper)
+                self.run_text(" ".join(rest[1:]), [new_shell], deeper)
                 return here
         if exe == "watch" and rest:
-            self.run_text(" ".join(rest), [w], deeper)
+            if any(a == "--exec" or re.fullmatch(r"-[a-zA-Z]*x[a-zA-Z]*", a) for a in args[:i]):
+                self._sub(rest, w, ctx)  # started directly: the words keep their quoting
+            else:
+                self.run_text(" ".join(rest), [new_shell], deeper)
             return here
         if exe == "parallel":
             self.note(ask("obfuscation.dynamic_arguments", "high", "parallel builds commands from its input.", raw))
@@ -480,8 +566,8 @@ class Rules:
                 continue
             m = re.match(r"([^=\s-][^=]*)=", tok)
             if m:
-                self.check_env(m.group(1), tok[m.end() :])
-                w = w.set(m.group(1), tok[m.end() :])
+                self.check_env(m.group(1), tok[m.end() :], w)
+                w = w.set(m.group(1), tok[m.end() :]).export(m.group(1))
                 i += 1
                 continue
             if not tok.startswith("-"):
@@ -546,6 +632,7 @@ class Rules:
             i += 2 if tok[-1] in "oO" else 1
         rest = args[i:]
         deeper = replace(ctx, depth=ctx.depth + 1)
+        w = w.child(ctx.env)
         if inline:
             if rest:
                 self.run_text(rest[0], [w], deeper)
@@ -591,14 +678,23 @@ class Rules:
 
     def _maybe_path(self, text: str, w: "World", exe: str) -> None:
         """An argument of a command we have no rule for: check it if it looks like a path."""
+        if UNKNOWN in text and not text.replace(UNKNOWN, ""):
+            self.path(w, text, "read", exe)  # nothing is known about it, so it may name any file
+            return
         if text.startswith("-") and not text.startswith("--"):
-            text = text[2:]
-            if not text.startswith(("/", ".", "~")):
+            # A value glued to a short option: -o../out/file, -MFfile, -I/usr/include
+            flag = text
+            m = re.match(r"-[^=]*=(.+)|-[A-Za-z]{1,3}?((?:~|\.\.?)?/.*|\.\.|\..+)", text, re.S)
+            if not m:
+                return
+            text = m.group(1) or m.group(2)
+            if any(c.isspace() for c in text):
                 return
             sensitive, why = check_sensitive_path(normalize(os.path.join(w.cwd or "/_", plain(text))), "/_", self.ws)
             if sensitive:
                 self.note(deny("path.sensitive_read", "critical", f"{exe}: sensitive path blocked ({why}).", text))
-            return
+            if flag[1] in "ILDW":  # search directories, definitions, and warnings of compilers
+                return
         if text.startswith("--"):
             text = text.partition("=")[2]
         if not text or any(c.isspace() for c in text):
@@ -626,21 +722,29 @@ class Rules:
             sensitive, _ = check_sensitive_path(full, os.path.realpath(full), self.ws)
             outside = not is_within_workspace(os.path.realpath(full), self.ws)
             if sensitive or has_glob(piece) or (outside and os.path.lexists(top)):
-                if "/" in piece or sensitive or os.path.lexists(full):
+                if "/" in piece or sensitive or has_glob(piece) or os.path.lexists(full):
                     self.path(w, piece, "read", exe)
             elif self.pol.extra_denied_paths:
                 self.path(w, piece, "read", exe)
 
-    def _tree(self, w: "World", folder: str, exe: str, include: tuple[str, ...] = ()) -> None:
+    def _file_list(self, w: "World", ctx: "Ctx", exe: str, raw: str) -> None:
+        """The command reads the names of its input files from standard input."""
+        names = [n for n in re.split(r"[\n\0]", ctx.text or "") if n]
+        for name in names[:200]:
+            self.path(w, name, "read", exe)
+        if ctx.text is None or len(names) > 200:
+            self.note(ask("path.unresolved", "medium", f"{exe} reads file names from its input.", raw))
+
+    def _tree(self, w: "World", folder: str, exe: str, include: tuple[str, ...] = (), git_only: bool = False) -> None:
         """A recursive read: warn when the tree contains secrets."""
         if UNKNOWN in folder or has_glob(folder) or w.cwd is None:
             return
         full = os.path.join(w.cwd, folder)
         if os.path.isdir(full):
             real = os.path.realpath(full)
-            key = (real, include)
+            key = (real, (*include, "\0") if git_only else include)
             if key not in self.trees:
-                self.trees[key] = find_sensitive_in_tree(real, self.ws, self.pol, include)
+                self.trees[key] = find_sensitive_in_tree(real, self.ws, self.pol, include, git_only)
             hit = self.trees[key]
             if hit:
                 self.note(ask("path.sensitive_in_tree", "high", f"{exe} would include a sensitive file.", hit))
@@ -652,6 +756,15 @@ class Rules:
             self.note(deny("net.exfiltration_tool", "critical", f"Network transfer/shell tool blocked ({exe}).", raw))
         if exe == "kill" and "-1" in args[1:]:
             self.note(deny("sys.kill_all", "critical", "Signalling every process is blocked.", raw))
+        if exe == "date":
+            for v in _values(split_options(args, "dfrsI", ("date", "file", "reference", "set"))[0], "f", "file"):
+                if v != "-":
+                    self.path(w, v, "read", exe)
+        if exe == "history":
+            opts, pos = split_options(args, "d")
+            for p in pos:
+                if _has(opts, "r", "n", "w", "a"):
+                    self.path(w, p, "read" if _has(opts, "r", "n") else "write", exe)
         if exe in _TEXT_ONLY:
             return
         method = {
@@ -659,6 +772,7 @@ class Rules:
             "bsdtar": self._tar, "curl": self._curl, "wget": self._wget, "dd": self._dd, "sort": self._sort, "rsync": self._rsync,
             "zip": self._zip, "unzip": self._unzip, "systemctl": self._systemctl, "docker": self._container,
             "podman": self._container, "patch": self._patch, "ln": self._ln,
+            "sqlite3": self._sqlite, "mktemp": self._mktemp, "cpio": self._cpio, "pax": self._cpio,
         }.get(exe)
         if exe in ("awk", "gawk", "mawk", "nawk"):
             method = self._awk
@@ -674,6 +788,11 @@ class Rules:
             method = self._interpreter
         if method is not None:
             method(exe, args, w, ctx, raw)
+            # Safety net for options the rule above does not know: --anything=../outside
+            for a in args:
+                name, eq, value = a.partition("=")
+                if eq and name.startswith("--") and name[2:] not in _TEXT_OPTIONS and value.strip("/") and UNKNOWN not in value:
+                    self._maybe_path(a, w, exe)
             return
         for a in args:
             self._maybe_path(a, w, exe)
@@ -681,11 +800,13 @@ class Rules:
             if ctx.piped or ctx.text is not None:
                 self.note(deny("net.piped_exfiltration", "critical", f"Piping local data into {exe} is blocked.", raw))
             self.note(ask("net.outbound_request", "medium", f"Outbound network call via {exe} requires approval.", raw))
-        if exe in ("make", "gmake") and (ctx.text is not None or ctx.piped):
-            self.note(ask("exec.inline_makefile", "high", "make would run rules from its input.", raw))
+        if exe in ("make", "gmake", "remake"):
+            inline = any(a.startswith("--ev") or re.match(r"-[a-zA-Z]*E", a) or "$(shell" in a or "${shell" in a or "!=" in a for a in args)
+            if inline or ctx.text is not None or ctx.piped:
+                self.note(ask("exec.inline_makefile", "high", "make would run rules from its arguments or input.", raw))
         if exe in _EDITORS and any(a.startswith(("-c", "+", "-e", "-s", "-ex", "--batch", "--eval", "-S")) or exe in ("ex", "ed") for a in args):
             self.note(ask("exec.editor_commands", "high", f"{exe} can run commands from its arguments.", raw))
-        if exe in ("sqlite3", "psql", "mysql") and re.search(r"(?:^|\s)[.\\](?:shell|system|sh|read|import|output|once|!|copy)|load_extension|writefile|readfile|\\!", raw):
+        if exe in ("psql", "mysql", "mariadb") and re.search(r"(?:^|\s)[.\\](?:shell|system|sh|read|import|output|once|!|copy)|load_extension|writefile|readfile|\\!", raw):
             self.note(ask("exec.database_shell", "high", f"{exe} meta-commands can run programs or touch files.", raw))
         if exe == "man" and any(a.startswith(("-P", "--pager", "-H", "--html")) for a in args):
             self.note(ask("exec.pager_override", "high", "man would start the given program.", raw))
@@ -712,6 +833,8 @@ class Rules:
             self.note(ask("exec.helper_program", "high", "sort would start the given program.", raw))
         for v in _values(opts, "o", "output"):
             self.path(w, v, "write", exe)
+        if "-" in _values(opts, "files0-from"):
+            self._file_list(w, ctx, exe, raw)
         for p in pos + _values(opts, "files0-from"):
             if p != "-":
                 self.path(w, p, "read", exe)
@@ -826,7 +949,16 @@ class Rules:
             self.path(w, s, "delete" if deletes else "read", exe)
         if deletes and not any(re.search(r"[A-Za-z0-9]", n) for n in names):
             self.note(ask("fs.find_delete", "high", "find -delete without a name filter requires confirmation.", raw))
-        patterns = [tests[j + 1] for j, a in enumerate(tests[:-1]) if a in ("-name", "-iname")]
+        patterns: list[str] = []
+        filtered = True  # every branch of the expression is limited by a name
+        branch_named = False
+        for j, a in enumerate([*tests, "-o"]):
+            if a in ("-o", "-or", ","):
+                filtered = filtered and branch_named
+                branch_named = False
+            elif a in ("-name", "-iname") and j + 1 < len(tests):
+                patterns.append(tests[j + 1].lower() if a == "-iname" else tests[j + 1])
+                branch_named = branch_named or tests[j - 1 : j] not in (["!"], ["-not"])
         j = 0
         while j < len(tests):
             a = tests[j]
@@ -839,11 +971,11 @@ class Rules:
                 while end < len(tests) and tests[end] not in (";", "+"):
                     end += 1
                 inner = tests[j + 1 : end]
-                self._find_exec(inner, starts, patterns, w, ctx)
+                self._find_exec(inner, starts, patterns, filtered, w, ctx)
                 j = end
             j += 1
 
-    def _find_exec(self, inner: list[str], starts: list[str], names: list[str], w: "World", ctx: "Ctx") -> None:
+    def _find_exec(self, inner: list[str], starts: list[str], names: list[str], filtered: bool, w: "World", ctx: "Ctx") -> None:
         if not inner:
             return
         exe = inner[0].rsplit("/", 1)[-1]
@@ -857,10 +989,11 @@ class Rules:
                 if name:
                     probe = plain(name).replace("*", "").replace("?", "")
                     sensitive, why = check_sensitive_path(normalize("/_/" + probe), "/_")
-                    if sensitive and exe != "echo":
+                    why = why or pattern_hits_secret(activate_globs(plain(name)))
+                    if (sensitive or why) and exe != "echo":
                         self.note(deny("path.sensitive_read", "critical", f"find passes sensitive files to {exe} ({why}).", plain(name)))
-            if not names and exe not in _METADATA_ONLY:
-                self._tree(w, s, exe)
+            if exe not in _METADATA_ONLY:
+                self._tree(w, s, exe, tuple(plain(n) for n in names) if filtered else ())
 
     def _grep(self, exe: str, args: list[str], w: "World", ctx: "Ctx", raw: str) -> None:
         short = "efgtTmABCrjMEd" if exe == "rg" else "efmABCdD"
@@ -898,7 +1031,7 @@ class Rules:
             if p != "-":
                 self.path(w, p, "write" if in_place else "read", exe)
         for s in scripts:
-            understood, touched = sed_script_files(plain(s).replace(UNKNOWN, "x"))
+            understood, touched = sed_script_files(plain(s))
             for cmd, name in touched:
                 if cmd == "e":
                     self.note(ask("exec.sed_execute", "high", "sed e runs a shell command.", raw))
@@ -910,7 +1043,15 @@ class Rules:
                 self.note(ask("exec.sed_script", "medium", "The sed script could not be checked.", raw))
 
     def _awk(self, exe: str, args: list[str], w: "World", ctx: "Ctx", raw: str) -> None:
-        opts, pos = split_options(args, "fvFieEl", ("file", "assign", "field-separator", "include", "source", "exec", "load"))
+        opts, pos = split_options(args, "fvFieEl", ("file", "assign", "field-separator", "include", "source", "exec", "load"), "opdDL")
+        for k, v in opts:
+            if v and k in ("o", "p", "d", "pretty-print", "profile", "dump-variables"):
+                self.path(w, v, "write", exe)
+        if _has(opts, "l", "load", "D", "debug"):
+            self.note(ask("exec.helper_program", "high", "awk would load an extension or debugger commands.", raw))
+        for v in _values(opts, "i", "include"):
+            if v != "inplace":
+                self.path(w, v, "read", exe)
         programs = _values(opts, "e", "source")
         files = _values(opts, "f", "file", "E", "exec")
         if not programs and not files:
@@ -952,6 +1093,8 @@ class Rules:
             if k in ("C", "directory") and v is not None:
                 (w, *_), _ = self._cd_quiet(v, w)
                 self.path(w, ".", "write" if _has(opts, "x", "extract", "get") else "read", "tar -C")
+        for v in _values(opts, "g", "listed-incremental", "index-file", "one-top-level", "volno-file"):
+            self.path(w, v, "write", exe)
         creating = _has(opts, "c", "r", "u", "A", "create", "append", "update", "catenate", "concatenate", "delete")
         base = w
         for v in _values(opts, "f", "file"):
@@ -960,6 +1103,8 @@ class Rules:
         for v in _values(opts, "T", "files-from", "X", "exclude-from", "add-file"):
             if v != "-":
                 self.path(w, v, "read", exe)
+        if creating and "-" in _values(opts, "T", "files-from"):
+            self._file_list(w, ctx, exe, raw)
         if _has(opts, "remove-files"):
             for p in pos:
                 self.path(w, p, "delete", exe)
@@ -973,6 +1118,7 @@ class Rules:
     def _cd_quiet(self, target: str, w: "World") -> tuple[list["World"], list["World"]]:
         """Directory options (-C): same resolution as cd, reported by the caller."""
         if UNKNOWN in target or has_glob(target) or (w.cwd is None and not target.startswith("/")):
+            self.note(ask("path.unknown_chdir", "high", "The directory being entered cannot be determined.", plain(target).replace(UNKNOWN, "$?")))
             return [replace(w, cwd=None, lcwd=None)], []
         real = normalize(os.path.realpath(os.path.join(w.cwd or "/", target)))
         self.path(w, target, "read", "directory option")
@@ -982,6 +1128,63 @@ class Rules:
         self.note(ask("net.outbound_request", "high", "The destination is on another machine.", raw))
         return True
 
+    def _cpio(self, exe: str, args: list[str], w: "World", ctx: "Ctx", raw: str) -> None:
+        opts, pos = split_options(args, "CDEFHIMORbfsxT", ("file", "directory", "pattern-file", "format", "owner", "io-size", "message"))
+        archives = _values(opts, "F", "file", "O") if exe == "cpio" else _values(opts, "f")
+        extracting = _has(opts, "i", "extract", "p", "pass-through") if exe == "cpio" else _has(opts, "r")
+        for v in archives:
+            self.path(w, v, "read" if extracting else "write", exe)
+        for v in _values(opts, "I", "E", "pattern-file"):
+            self.path(w, v, "read", exe)
+        for v in _values(opts, "D", "directory"):
+            (w, *_), _ = self._cd_quiet(v, w)
+        if _has(opts, "o", "create", "p", "pass-through") or (exe == "pax" and _has(opts, "w")):
+            if not pos or exe == "cpio":
+                self._file_list(w, ctx, exe, raw)
+        for p in pos:
+            self.path(w, p, "write" if _has(opts, "p", "pass-through") else "read", exe)
+        if extracting and not _has(opts, "t", "list", "p", "pass-through"):
+            self.note(ask("fs.archive_absolute", "high", f"{exe} can write outside the workspace when it extracts.", raw))
+
+    def _mktemp(self, exe: str, args: list[str], w: "World", ctx: "Ctx", raw: str) -> None:
+        opts, pos = split_options(args, "p", ("suffix",))
+        folders = _values(opts, "p", "tmpdir")
+        for v in folders:
+            self._write_unless_temp(w, v, exe)
+        for p in pos:
+            if "/" in p or UNKNOWN in p:
+                self._write_unless_temp(w, os.path.dirname(p) or p, exe)
+
+    def _sqlite(self, exe: str, args: list[str], w: "World", ctx: "Ctx", raw: str) -> None:
+        pos: list[str] = []
+        texts: list[str] = [ctx.text] if ctx.text is not None else []
+        i = 0
+        while i < len(args):
+            name = args[i].lstrip("-") if args[i].startswith("-") else ""
+            i += 1
+            if not name:
+                pos.append(args[i - 1])
+            elif name in ("cmd", "init", "separator", "newline", "nullvalue", "maxsize", "mmap", "vfs", "lookaside", "pagecache", "heap"):
+                if name == "cmd":
+                    texts += args[i : i + 1]
+                elif name == "init" and i < len(args):
+                    self.path(w, args[i], "read", exe)
+                    self.note(ask("exec.database_shell", "high", "sqlite3 would run commands from a file.", raw))
+                i += 2 if name in ("lookaside", "pagecache") else 1
+            elif name.startswith("A") or name == "archive":
+                self.note(ask("exec.database_shell", "high", "sqlite3 archive options read and write files.", raw))
+        for p in pos[:1]:
+            if p and not p.startswith(":memory:"):
+                self.path(w, re.sub(r"^file:(?://(?=/))?|\?.*$", "", p) if p.startswith("file:") else p, "write", exe)
+        for text in texts + pos[1:]:
+            words = [line.split()[0] for line in plain(text).splitlines() if line.lstrip().startswith(".")]
+            risky = any(word not in _SQLITE_SAFE_DOT for word in words)
+            risky |= bool(re.search(r"(?i)\battach\b|\bvacuum\b.*\binto\b|\b(?:load_extension|readfile|writefile|edit|fsdir|zipfile|temp_store_directory)\b", text, re.S))
+            if risky or UNKNOWN in text:
+                self.note(ask("exec.database_shell", "high", "sqlite3 commands can run programs or touch other files.", raw))
+        if ctx.piped:
+            self.note(ask("exec.database_shell", "high", "sqlite3 would run commands from its input.", raw))
+
     def _zip(self, exe: str, args: list[str], w: "World", ctx: "Ctx", raw: str) -> None:
         opts, pos = split_options(args, "bnOPtxiTs", ("output-file", "out", "temp-path", "unzip-command"))
         if any(a.startswith("-TT") for a in args) or _has(opts, "unzip-command"):
@@ -989,6 +1192,8 @@ class Rules:
         for p in pos[:1] + _values(opts, "O", "output-file", "out"):
             if p != "-":
                 self.path(w, p, "write", exe)
+        if _has(opts, "@"):
+            self._file_list(w, ctx, exe, raw)
         for p in pos[1:]:
             if p != "-":
                 self.path(w, p, "delete" if _has(opts, "m", "move") else "read", exe)
@@ -1007,7 +1212,10 @@ class Rules:
         opts, pos = split_options(args, "efBTM", ("rsh", "rsync-path", "files-from", "exclude-from", "include-from", "exclude", "include", "filter", "log-file", "password-file", "partial-dir", "backup-dir", "temp-dir", "port", "chmod"))
         dest, sources = pos[-1:], pos[:-1] or pos
         for v in _values(opts, "files-from", "password-file"):
-            self.path(w, v, "read", exe)
+            if v == "-":
+                self._file_list(w, ctx, exe, raw)
+            else:
+                self.path(w, v, "read", exe)
         for v in _values(opts, "log-file", "backup-dir", "temp-dir", "T"):
             self.path(w, v, "write", exe)
         remote = False
@@ -1065,6 +1273,18 @@ class Rules:
         def long_opt(name: str) -> bool:
             return any(name.startswith(x) for x in longs)
 
+        short, reads, writes, texts = _GIT_FILES.get(sub, ("", "", "", ""))
+        opts, pos = split_options(rest, short, [n for n in f"{reads} {writes} {texts}".split() if len(n) > 1])
+        for v in _values(opts, *reads.split()):
+            if v != "-":
+                self.path(w, v, "read", f"git {sub}")
+        for v in _values(opts, *writes.split()):
+            self.path(w, v, "write", f"git {sub}")
+        if any("ext::" in a or a.startswith("fd::") for a in rest) or _has(opts, "exec", "remote", "receive-pack", "upload-pack") and sub != "rebase":
+            self.note(ask("git.helper_program", "high", "git would start another program or use another machine.", raw))
+        self._git_losses(sub, opts, pos, rest, w, raw)
+        self._git_files(sub, opts, pos, w, ctx, raw)
+
         if sub == "push":
             forced = "f" in letters or "d" in letters or long_opt("force") or long_opt("mirror") or long_opt("delete") or long_opt("prune")
             forced |= any(a.startswith("--force-") for a in flags) or any(a.startswith(("+", ":")) and len(a) > 1 for a in rest)
@@ -1079,26 +1299,26 @@ class Rules:
         elif sub == "clean" and ("f" in letters or long_opt("force")) and "n" not in letters:
             self.note(deny("git.clean_force", "high", "Destructive git clean is blocked.", raw))
         elif sub == "config":
-            words = [a for a in rest if not a.startswith("-") and a not in ("set", "get", "list", "unset")]
+            words = [a for a in pos if a not in ("set", "get", "list", "unset")]
             if _GIT_EXEC_CONFIG_RE.match(plain(words[0]) if words else "") and len(words) > 1:
                 self.note(deny("git.dangerous_config_override", "critical", "This git setting runs programs later.", raw))
             if long_opt("edit") or "e" in letters:
                 self.note(ask("git.config_edit", "medium", "Editing git config requires approval.", raw))
-            for a in rest:
-                if a.startswith("--file="):
-                    self.path(w, a[7:], "write", "git config")
-            for flag, value in zip(rest, rest[1:]):
-                if flag in ("-f", "--file"):
-                    self.path(w, value, "write", "git config")
+            for v in _values(opts, "f", "file"):
+                self.path(w, v, "write", "git config")
             return
         elif sub in ("filter-branch", "filter-repo", "daemon", "instaweb", "send-email"):
             self.note(ask("git.risky_subcommand", "high", f"git {sub} requires approval.", raw))
         if sub in ("clone", "init", "worktree"):
-            words = [a for a in rest if not a.startswith("-")]
-            targets = words[1:2] if sub == "clone" else words[:1] if sub == "init" else words[1:2]
+            targets = pos[1:2] if sub != "init" else pos[:1]
+            if sub == "clone" and pos and not _REMOTE_RE.fullmatch(plain(pos[0])) and "://" not in pos[0]:
+                self.path(w, pos[0], "read", "git clone")
             for t in targets:
-                self.path(w, t, "write", f"git {sub}")
-            if w.cwd and not targets and not is_within_workspace(w.cwd, self.ws):
+                if sub != "worktree" or pos[0] in ("add", "move", "remove"):
+                    self.path(w, t, "write", f"git {sub}")
+            if sub == "worktree" and pos[:1] == ["move"]:
+                self.path(w, pos[-1], "write", "git worktree")
+            if w.cwd and not targets and sub != "worktree" and not is_within_workspace(w.cwd, self.ws):
                 self.path(w, ".", "write", f"git {sub}")
             for a in rest:
                 if a.startswith("--upload-pack") or a.startswith("ext::") or (sub == "clone" and a in ("-u", "-c", "--config")):
@@ -1124,12 +1344,7 @@ class Rules:
         if sub in ("difftool", "mergetool"):
             self.note(ask("git.helper_program", "medium", f"git {sub} starts another program.", raw))
 
-        for k, a in enumerate(rest):
-            if a.startswith("--output="):
-                self.path(w, a.split("=", 1)[1], "write", f"git {sub}")
-            elif a in ("-o", "--output", "--output-directory") and sub in ("archive", "format-patch", "diff", "bundle") and k + 1 < len(rest):
-                self.path(w, rest[k + 1], "write", f"git {sub}")
-        reads_content = sub in ("show", "diff", "blame", "annotate", "cat-file", "add", "stage", "hash-object", "archive", "stash")
+        reads_content = sub in ("show", "diff", "blame", "annotate", "cat-file", "add", "stage", "hash-object", "archive", "stash", "update-index", "grep")
         changes = sub in ("checkout", "restore", "rm", "mv", "apply", "am")
         if not (reads_content or changes):
             return
@@ -1141,9 +1356,11 @@ class Rules:
             if a in ("-b", "-B", "-m", "--message", "-s", "--source"):
                 skip = True
                 continue
-            if a.startswith("-") or a == "":
+            if a.startswith("-") or a == "" or (sub == "grep" and a not in pos):
                 continue
             target = a.split(":", 1)[1] if ":" in a and not a.startswith(":") else a
+            if UNKNOWN in target:
+                self.path(w, target, "read", f"git {sub}")
             if not target or UNKNOWN in target:
                 continue
             full = normalize(os.path.join(w.cwd or "/_", plain(target)))
@@ -1158,6 +1375,74 @@ class Rules:
             if (has_glob(target) or os.path.lexists(full)) and (reads_content or changes):
                 if self.pol.extra_denied_paths or not is_within_workspace(real, self.ws) or has_glob(target):
                     self.path(w, target, "write" if sub in ("rm", "mv") else "read", f"git {sub}")
+
+    def _git_losses(self, sub: str, opts: Opts, pos: list[str], rest: list[str], w: "World", raw: str) -> None:
+        """Ask before git throws away work that is not stored in any commit."""
+        force = _has(opts, "f") or any(k and len(k) > 1 and "force".startswith(k) for k, _ in opts)
+        lost = False
+        if sub == "checkout":
+            new_branch = _has(opts, "b", "B", "orphan", "t", "track", "d", "detach")
+            after = rest[rest.index("--") + 1 :] if "--" in rest else []
+            single = len(pos) == 1 and (has_glob(pos[0]) or pos[0].startswith(":") or os.path.lexists(os.path.join(w.cwd or "/_", plain(pos[0]))))
+            lost = force or bool(after) or _has(opts, "p", "patch", "pathspec-from-file") or (not new_branch and (len(pos) > 1 or single))
+        elif sub == "switch":
+            lost = force or _has(opts, "discard-changes")
+        elif sub == "restore":
+            lost = not _has(opts, "S", "staged") or _has(opts, "W", "worktree")
+        elif sub == "read-tree":
+            lost = _has(opts, "u", "reset")
+        elif sub == "reset":
+            lost = _has(opts, "merge")
+        elif sub in ("checkout-index", "worktree"):
+            lost = force and pos[:1] != ["add"]
+        elif sub == "rm" and not _has(opts, "cached", "n", "dry-run"):
+            broad = any(has_glob(p) or os.path.realpath(os.path.join(w.cwd or "/", plain(p))) == self.ws for p in pos)
+            lost = force or (_has(opts, "r") and broad)
+        elif sub == "stash":
+            lost = pos[:1] in (["drop"], ["clear"])
+        elif sub == "reflog":
+            lost = pos[:1] in (["expire"], ["delete"])
+        elif sub == "gc":
+            lost = any(k == "prune" and v in ("now", "all") for k, v in opts)
+        elif sub == "prune":
+            lost = not _has(opts, "n", "dry-run")
+        if lost:
+            self.note(ask("git.discard_changes", "medium", f"git {sub} can throw away work that was not committed.", raw))
+
+    def _git_files(self, sub: str, opts: Opts, pos: list[str], w: "World", ctx: "Ctx", raw: str) -> None:
+        """Subcommands that read ordinary files or write files named by an operand."""
+        verb = f"git {sub}"
+        if sub.startswith("credential"):
+            self.note(ask("git.credentials", "high", "git credential helpers print or store passwords.", raw))
+        if sub == "checkout-index":
+            for v in [v for k, v in opts if k == "prefix" and v]:
+                self.path(w, v + "x", "write", verb)
+        if sub == "bundle" and len(pos) > 1 and pos[1] != "-":
+            self.path(w, pos[1], "write" if pos[0] == "create" else "read", verb)
+        if sub == "apply" and _has(opts, "unsafe-paths"):
+            self.note(ask("fs.archive_absolute", "high", "git apply could change files outside the repository.", raw))
+        plain_files = _has(opts, "no-index", "untracked", "no-exclude-standard")
+        if sub == "grep":
+            targets = pos if _has(opts, "e", "f") else pos[1:]
+            pos[:] = targets
+            if plain_files:
+                for p in targets:
+                    self.path(w, p, "read", verb)
+                for p in targets or ["."]:
+                    self._tree(w, p, verb, git_only=not _has(opts, "no-index", "no-exclude-standard"))
+        elif sub == "diff" and plain_files:
+            for p in pos:
+                if p != "-":
+                    self.path(w, p, "read", verb)
+                    self._tree(w, p, verb)
+        elif sub in ("add", "stage") and not _has(opts, "n", "dry-run", "u", "update"):
+            for p in pos or (["."] if _has(opts, "A", "all") else []):
+                self._tree(w, p, verb, git_only=not _has(opts, "f", "force"))
+        elif sub == "stash" and pos[:1] in ([], ["push"], ["save"]):
+            if _has(opts, "a", "all"):
+                self._tree(w, ".", verb)
+            elif _has(opts, "u", "include-untracked"):
+                self._tree(w, ".", verb, git_only=True)
 
     # -- network
 

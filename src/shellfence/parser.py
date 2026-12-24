@@ -38,7 +38,7 @@ class ObfuscationError(ShellSyntaxError):
 @dataclass(frozen=True)
 class Var:
     name: str
-    op: str  # "" for plain, ":-" for default-like, ":+" for alternate, "?" for anything else
+    op: str  # "" for plain, ":-" for default, ":=" for default that is also stored, ":+" for alternate, "?" for anything else
     alt: tuple[Any, ...]
     quoted: bool
 
@@ -219,7 +219,7 @@ class _Lexer:
         for op in (":-", ":=", "-", "=", ":+", "+"):
             if rest.startswith(op):
                 alt = tuple(_Lexer(rest[len(op) :], self.depth + 1).fragment(heredoc=quoted))
-                return Var(name, ":+" if "+" in op else ":-", alt, quoted)
+                return Var(name, ":+" if "+" in op else ":=" if "=" in op else ":-", alt, quoted)
         del inner
         return Var(name or "?", "?", (), quoted)
 
@@ -334,7 +334,13 @@ class _Lexer:
             return None
         literal = "".join(a[0] for a in out) if simple else None  # type: ignore[index]
         assign = _assignment(out)
-        alts = [out] if assign else _brace_expand(out)
+        try:
+            # An argument such as if={a,b} looks like an assignment but is still expanded.
+            alts = _brace_expand(out)
+        except ShellSyntaxError:
+            if not assign:
+                raise
+            alts = [[(UNKNOWN, True)]]
         return Word(alternatives=alts, literal=literal, assign=assign)
 
     def _array(self) -> None:

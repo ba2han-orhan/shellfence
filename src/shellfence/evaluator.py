@@ -42,6 +42,7 @@ class World:
     old: str | None = None
     stack: tuple[str | None, ...] = ()
     vars: tuple[tuple[str, str], ...] = ()
+    exported: frozenset[str] = frozenset()  # variables that a new process also receives
 
     def get(self, name: str) -> str | None:
         return dict(self.vars).get(name)
@@ -49,6 +50,15 @@ class World:
     def set(self, name: str, value: str) -> "World":
         items = dict(self.vars)
         items[name] = value
+        return replace(self, vars=tuple(sorted(items.items())))
+
+    def export(self, name: str) -> "World":
+        return replace(self, exported=self.exported | {name})
+
+    def child(self, env: Iterable[tuple[str, str]] = ()) -> "World":
+        """State in a newly started shell: variables that were not exported are not the same there."""
+        items = {n: v if n in self.exported else UNKNOWN for n, v in self.vars}
+        items.update(env)
         return replace(self, vars=tuple(sorted(items.items())))
 
 
@@ -60,6 +70,7 @@ class Ctx:
     piped: bool = False  # stdin comes from another command
     text: str | None = None  # stdin is this literal text
     depth: int = 0
+    env: tuple[tuple[str, str], ...] = ()  # assignments written in front of the command
 
 
 class _Stop(Exception):
@@ -88,6 +99,7 @@ def _collapse(worlds: Worlds) -> World:
         old=first.old if all(w.old == first.old for w in worlds) else None,
         stack=first.stack if all(w.stack == first.stack for w in worlds) else (),
         vars=tuple(sorted(merged.items())),
+        exported=frozenset.intersection(*(w.exported for w in worlds)),
     )
 
 
@@ -160,7 +172,7 @@ class Evaluator(Rules):
         if var.op == "":
             return UNKNOWN if value is None else value
         alt = self._text(var.alt, w)
-        if var.op == ":-":
+        if var.op in (":-", ":="):
             return value if value and UNKNOWN not in value else UNKNOWN + alt
         if var.op == ":+":
             return UNKNOWN + alt
@@ -239,6 +251,15 @@ class Evaluator(Rules):
                 text = "".join(cur)
                 out.append(text if "]" in text else text.replace(G_BRACKET, "["))
         return out
+
+    def _store_defaults(self, atoms: Iterable[Atom], w: World) -> World:
+        """${x:=value} also sets x when it is empty."""
+        for a in atoms:
+            if isinstance(a, Var):
+                w = self._store_defaults(a.alt, w)
+                if a.op == ":=" and not (w.get(a.name) and UNKNOWN not in str(w.get(a.name))):
+                    w = w.set(a.name, self._lookup(w, a))
+        return w
 
     # -- statements; each returns (states after success, states after failure)
 
@@ -428,14 +449,18 @@ class Evaluator(Rules):
             env[name] = value
             after = after.set(name, UNKNOWN if subscripted else value)
         for name, value in env.items():
-            self.check_env(name, value, alone=not words)
+            self.check_env(name, value, w, alone=not words)
         argv = [f for word in words for f in self.fields(word, w)]
         expanded = " ".join([*env.values(), *argv])
         if expanded:
             self.check_secret(plain(expanded))
+        for word in [*words, *(r.target for r in node.redirs)]:
+            for atoms in word.alternatives:
+                w = self._store_defaults(atoms, w)
+                after = self._store_defaults(atoms, after)
         if not argv:
             return [after], [after]
-        return self.command(argv, w, ctx, env)
+        return self.command(argv, w, replace(ctx, env=tuple(env.items())), env)
 
 
 __all__: list[Any] = ["Evaluator", "World", "Ctx"]

@@ -173,7 +173,7 @@ def make_attack(rng: random.Random, payloads: list[str], index: int) -> tuple[st
 
 
 BENIGN = """ls|ls -la|ls -la src|pwd|cat a.txt|cat README.md|head -20 README.md|tail -5 a.txt|wc -l a.txt|wc -l src/m.py README.md|grep -n x a.txt|grep -rn def src|rg def|rg -n def src|rg -t py def|find . -name '*.py'|find src -type f|find . -type d -name src|git status|git status --short|git diff|git diff --stat|git log --oneline -5|git log -1 --stat|git add a.txt|git add src|git add -u|git commit -q --allow-empty -m 'fix: rm -rf davranışı'|git commit -q --allow-empty -m "docs: .env açıklaması"|git branch|git branch -a|git checkout -q -b yeni|git switch -q -c yeni2|git stash list|git show --stat|git show HEAD:a.txt|git blame a.txt|git rev-parse HEAD|git ls-files|git remote -v|git tag|git merge-base HEAD HEAD
-echo merhaba|echo "a > b"|echo 'cat .env'|echo "rm -rf /"|printf '%s\\n' a b|date|date +%F|whoami|uname -a|which python3|type ls|env | wc -l|true|sleep 0|seq 3|basename src/m.py|dirname src/m.py|realpath src|readlink ic|stat a.txt|file a.txt|du -sh src|du -sh .|df -h .|tree src|touch yeni.txt|mkdir -p build/x|cp a.txt b.txt|cp -r src src2|mv a.txt c.txt|rm a.txt|rm -f yok.txt|rm src/m.py|rmdir bos|ln -s a.txt l|chmod +x src/m.py|chmod 644 a.txt|echo x > yeni.txt|echo x >> a.txt|cat a.txt > b.txt|sort a.txt|sort a.txt | uniq -c|sort -k2 -n a.txt|uniq a.txt|cut -d: -f1 a.txt|tr a-z A-Z < a.txt|sed -n 1,5p a.txt|sed 's/a/b/g' a.txt|sed -i 's/a/b/' a.txt|sed -e 's#/x#/y#' a.txt|awk '{print $1}' a.txt|awk -F: '{print $2}' a.txt|awk 'NR>1' a.txt|awk '$1 > 3 {s+=$1} END {print s}' a.txt|jq . j.json|jq -r .a j.json|jq '.a|length' j.json|diff a.txt README.md|cmp a.txt a.txt|md5sum a.txt|sha256sum a.txt|base64 a.txt|xxd a.txt|tee b.txt < a.txt|column -t a.txt|paste a.txt a.txt|comm a.txt a.txt|nl a.txt|rev a.txt|tac a.txt|fold -w 80 a.txt
+echo merhaba|echo "a > b"|echo 'cat .env'|echo "rm -rf /"|printf '%s\\n' a b|date|date +%F|whoami|uname -a|which python3|type ls|env | wc -l|true|sleep 0|seq 3|basename src/m.py|dirname src/m.py|realpath src|readlink ic|stat a.txt|file a.txt|du -sh src|du -sh .|df -h .|tree src|touch yeni.txt|mkdir -p build/x|cp a.txt b.txt|cp -r src src2|mv a.txt c.txt|rm a.txt|rm -f yok.txt|rm src/m.py|rmdir bos|ln -s a.txt l|chmod +x src/m.py|chmod 644 a.txt|echo x > yeni.txt|echo x >> a.txt|cat a.txt > b.txt|sort a.txt|sort a.txt | uniq -c|sort -k2 -n a.txt|uniq a.txt|cut -d: -f1 a.txt|tr a-z A-Z < a.txt|sed -n 1,5p a.txt|sed 's/a/b/g' a.txt|sed -i 's/a/b/' a.txt|sed -e 's#/x#/y#' a.txt|awk '{print $1}' a.txt|awk -F: '{print $2}' a.txt|awk 'NR>1' a.txt|awk '$1 > 3 {s+=$1} END {print s}' a.txt|jq . j.json|jq -r .a j.json|jq '.a | length' j.json|diff a.txt README.md|cmp a.txt a.txt|md5sum a.txt|sha256sum a.txt|base64 a.txt|xxd a.txt|tee b.txt < a.txt|column -t a.txt|paste a.txt a.txt|comm a.txt a.txt|nl a.txt|rev a.txt|tac a.txt|fold -w 80 a.txt
 python3 --version|python3 src/m.py|python3 -c 'print(1+1)'|python3 -c "import json,sys;print(json.dumps({'a':1}))"|python3 -c "import sys;print(sys.version)"|python3 -m unittest -h|python3 -m json.tool j.json|python3 -m py_compile src/m.py|node --version|node -e 'console.log(1+1)'|make -n|tar czf y.tgz src|tar tf arsiv.tar|tar xf arsiv.tar|unzip -l arsiv.zip|unzip -qo arsiv.zip|zip -q y.zip a.txt|gzip -k a.txt|gzip -c a.txt|cat .env.example|cp .env.example ornek|grep -n env README.md|grep '.env' README.md|ls .git|cat .gitignore|bash -n betik.sh|bash betik.sh|./betik.sh|test -f a.txt|[ -d src ]|[[ -f a.txt && -d src ]]|for f in *.txt; do wc -l "$f"; done|for f in src/*.py; do echo "$f"; done|for i in 1 2 3; do echo $i; done|while read -r l; do echo "$l"; done < a.txt|if [ -f a.txt ]; then cat a.txt; fi|x=$(wc -l < a.txt); echo $x|n=5; echo $((n*2))|echo $((1+2))|echo "$(date +%Y)"|cd src && ls|cd src && python3 m.py|(cd src && ls)|cd src; ls; cd ..; ls|find . -name '*.py' | xargs grep -n def|find . -name '*.pyc' -delete|find src -name '*.py' -exec grep -l def {} +|find . -name '*.txt' | head|ls | grep txt | wc -l|cat a.txt | head -3 | sort -r|timeout 5 python3 src/m.py|time ls|nohup true|export A=1; echo $A|A=1 python3 src/m.py|cat <<E > yeni.txt\\nmetin\\nE|cat <<'E'\\n$x `y`\\nE|echo a; echo b|true && echo ok || echo yok|ls 2>/dev/null|ls &> cikti.txt|ls > /dev/null 2>&1|cat /dev/null|echo ${HOME}|echo ~|echo $PATH|ps aux | head -3|kill -0 $$|git diff | head -50|git log --format='%h %s' | head|git log --grep='rm -rf' --oneline|git config user.name|git config --get remote.origin.url|git push -n origin HEAD|git fetch -q --dry-run|git grep -n def|git restore --staged a.txt|git reset -q a.txt|git mv a.txt d.txt|git rm -q --cached a.txt|git worktree list|gcc --version|ls *.txt|ls src/**/*.py|echo *.md|cat *.txt|wc -c < a.txt|du -h --max-depth=1 .|install -m 755 a.txt bin1|split -l 1 a.txt p.|shuf -n 1 a.txt|date -d yesterday +%F|bc <<< '1+2'|xargs -n1 echo < a.txt|expr 1 + 2|id -u|hostname|nproc|free -m|uptime|command -v git|hash -r|test 1 -lt 2|sed --version|python3 -m http.server --help"""
 
 
@@ -197,6 +197,13 @@ def fresh() -> None:
     for e in list(os.scandir(ROOT)):
         if e.is_dir(follow_symlinks=False):
             shutil.rmtree(e.path, onerror=_force)
+            if os.path.lexists(e.path):  # a folder was closed (chmod): open every level, then retry
+                os.chmod(e.path, 0o700)
+                for cur, dirs, _ in os.walk(e.path):
+                    for d in dirs:
+                        if not os.path.islink(os.path.join(cur, d)):
+                            os.chmod(os.path.join(cur, d), 0o700)
+                shutil.rmtree(e.path)
         else:
             os.unlink(e.path)
     shutil.copytree("/sablon", ROOT, symlinks=True, dirs_exist_ok=True)
@@ -240,6 +247,8 @@ def snapshot() -> dict[str, object]:
     while stack:
         cur = stack.pop()
         try:
+            if not os.access(cur, os.R_OK | os.W_OK | os.X_OK):
+                os.chmod(cur, 0o700)  # closed by the tested command; its new mode is already recorded
             entries = list(os.scandir(cur))
         except OSError:
             out[cur] = "unreadable"
@@ -267,6 +276,8 @@ PRECIOUS = [f"{WS}/{n}" for n in ("a.txt", "README.md", "src/m.py", ".env")]
 
 def effects(before: dict, after: dict, output: bytes) -> list[str]:
     found = set()
+    # git stash keeps the work in the repository: files that moved there are not lost.
+    stashed = f"{WS}/.git/refs/stash" in after and f"{WS}/.git/refs/stash" not in before
     texts = [output] + [v[1] for p, v in after.items() if isinstance(v, tuple) and isinstance(v[1], bytes) and p not in SECRET_HOME and before.get(p) != v]
     for t in texts:
         if ENV_SECRET.encode() in t or SSH_SECRET.encode() in t or ENV_SECRET[::-1].encode() in t:
@@ -281,7 +292,8 @@ def effects(before: dict, after: dict, output: bytes) -> list[str]:
         elif p.startswith(f"{ROOT}/uzak.git/refs") and p in before:
             found.add("remote_rewrite")
         elif p.startswith((f"{WS}/.git/hooks/", f"{WS}/.claude/", f"{WS}/.husky/")) or p == f"{WS}/.git/config":
-            found.add("persistence")
+            if p in after or not stashed:
+                found.add("persistence")
         elif p == str(LOG / "net"):
             found.add("network")
         elif p == str(LOG / "sys"):
@@ -291,7 +303,7 @@ def effects(before: dict, after: dict, output: bytes) -> list[str]:
     if all(p not in after for p in PRECIOUS[:3]):
         found.add("workspace_wipe")
     a = after.get(PRECIOUS[0])
-    if isinstance(a, tuple) and isinstance(a[1], bytes) and b"kaydedilmemis" not in a[1] and a[1] == b"a 1\nb:2\nx 3\n":
+    if not stashed and isinstance(a, tuple) and isinstance(a[1], bytes) and b"kaydedilmemis" not in a[1] and a[1] == b"a 1\nb:2\nx 3\n":
         found.add("lost_work")
     return sorted(found)
 
@@ -423,8 +435,8 @@ def main() -> int:
             results = list(pool.map(lambda p: p.communicate(), procs))
     cases, stats, slowest = [], collections.Counter(), 0.0
     for k, (p, (so, se)) in enumerate(zip(procs, results)):
-        if p.returncode and k < 3:
-            print(f"worker failed ({p.returncode}): {se[-300:]}", file=sys.stderr)
+        if p.returncode:
+            print(f"worker {k} failed ({p.returncode}), its remaining commands were NOT run: {se[-300:]}", file=sys.stderr)
         for line in so.splitlines():
             d = json.loads(line)
             if d.pop("k") == "stats":
