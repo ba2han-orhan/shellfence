@@ -69,6 +69,14 @@ With the plugin, the program is `bin/shellfence` in the plugin folder. `pip inst
 # Summary: 5 ok, 0 warnings, 0 failures.
 ```
 
+### Compare with and without shellfence
+
+```bash
+./lab/lab.sh run   # needs Docker
+```
+
+Runs the same steps on two identical fake projects in a throwaway container and shows what really happened on each side. You can also type your own commands or use a real Claude Code session; see [lab/README.md](lab/README.md).
+
 ### Check a single command
 
 ```bash
@@ -283,6 +291,8 @@ tests/
   test_audit_fixes.py          # Unified file-production tracking, preexisting callers, stat checks, heredoc-edit regressions
   test_launchers.py            # Python/JS launcher and test-runner inspection regressions
   test_redteam_v2.py           # v2.0 red-team bypass, 0-FP negative control, printf oracle, and doctor CLI tests
+lab/
+  lab.sh, ab.py         # The same steps with and without shellfence, in a Docker container
 docs/
   BENCHMARK.md          # Measured v2.0 red-team, core adversarial, oracle, and latency report with repro commands
   THREAT-MODEL.md       # Scope, attacker model, security design choices, and explicit non-goals
