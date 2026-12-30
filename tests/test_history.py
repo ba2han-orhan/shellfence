@@ -362,6 +362,7 @@ class TestLearning(HistoryBase):
         self.addCleanup(shutil.rmtree, tmp, True)
         script = tmp / "helper.py"
         script.write_text("import subprocess\nprint('v1')\n", encoding="utf-8")
+        script.chmod(0o644)  # under umask 002 it would be group-writable, and such a script is never trusted
         cmd = f"python3 {script}"
 
         dec, _ = self.run_hook(cmd, s="s1", approve=True)
