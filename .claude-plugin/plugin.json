@@ -1,0 +1,10 @@
+{
+  "name": "shellfence",
+  "version": "0.2.0",
+  "description": "Safety check for agent commands: few questions, backups before deleting, approvals that last.",
+  "author": {
+    "name": "Batuhan Orhan"
+  },
+  "repository": "https://github.com/ba2han-orhan/shellfence",
+  "license": "MIT"
+}

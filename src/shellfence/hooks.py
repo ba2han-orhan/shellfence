@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from typing import Any
 
-from .model import Decision, Policy, allow, deny
-from .policy import evaluate_command, evaluate_content, evaluate_file_access
+from .classify import enrich_decision
+from .model import Decision, Inspection, Loss, Policy, Verdict, allow, ask, deny
+from .paths import find_sensitive_in_tree, git_file_status, in_scope, is_harmless_device, is_own_temp
+from .policy import evaluate, evaluate_command, evaluate_content, evaluate_file_access
 
 _SHELL_TOOLS = frozenset({"bash", "shell", "command_execution"})
 _WRITE_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit", "write_file", "edit_file"})
@@ -16,7 +19,21 @@ _SEARCH_TOOLS = frozenset({"grep", "glob", "ls"})
 _CONTENT_KEYS = ("content", "new_string", "new_source", "text")
 
 
-def _decide(payload: dict[str, Any], workspace: str | None, policy: Policy) -> Decision:
+def _is_backupable_file(path: str) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+
+
+def _decide(
+    payload: dict[str, Any],
+    workspace: str | None,
+    policy: Policy,
+    sink: list[Verdict] | None = None,
+    written: frozenset[str] = frozenset(),
+) -> Decision:
     cwd = payload.get("cwd")
     if cwd is not None and (not isinstance(cwd, str) or not os.path.isabs(cwd) or "\0" in cwd):
         return deny("hook.invalid_payload", "high", "Hook payload cwd must be an absolute path.")
@@ -41,7 +58,10 @@ def _decide(payload: dict[str, Any], workspace: str | None, policy: Policy) -> D
         cmd = data.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
             return deny("hook.invalid_payload", "high", f"{tool}: command must be a non-empty string.")
-        return evaluate_command(cmd, workspace=boundary, policy=policy, cwd=start)
+        verdict = evaluate(cmd, workspace=boundary, policy=policy, cwd=start, written=written)
+        if sink is not None:
+            sink.append(verdict)
+        return verdict.decision
 
     if name in _WRITE_TOOLS or name in _READ_TOOLS:
         paths = [data[k] for k in ("file_path", "path", "notebook_path") if k in data]
@@ -53,19 +73,64 @@ def _decide(payload: dict[str, Any], workspace: str | None, policy: Policy) -> D
             edits = data.get("edits") if isinstance(data.get("edits"), list) else []
             for source in [data, *(e for e in edits if isinstance(e, dict))]:
                 found += [evaluate_content(source[k], policy) for k in _CONTENT_KEYS if isinstance(source.get(k), str)]
+        dec = found[0]
         for action in ("deny", "ask"):
-            for dec in found:
-                if dec.action == action:
-                    return dec
-        return found[0]
+            for item in found:
+                if item.action == action:
+                    dec = item
+                    break
+            else:
+                continue
+            break
+        if op == "write":
+            resolved = tuple(dict.fromkeys(os.path.realpath(os.path.join(start, os.path.expanduser(p))) for p in paths))
+            losses: tuple[Loss, ...] = ()
+            inspected_paths: list[str] = []
+            git_checks: list[str] = []
+            backup_state = "none"
+            if policy.backup and dec.action != "deny":
+                found_losses: list[Loss] = []
+                for r in resolved:
+                    if is_harmless_device(r) or not in_scope(r, boundary, policy) or is_own_temp(r, boundary, policy) or not _is_backupable_file(r):
+                        continue
+                    inspected_paths.append(r)
+                    gstatus = git_file_status(r)
+                    if gstatus != "no_git":
+                        git_checks.append(f"{r}:{gstatus}")
+                    if gstatus == "clean":
+                        if backup_state == "none":
+                            backup_state = "not_needed"
+                        continue
+                    found_losses.append(Loss(r, ask("fs.no_backup", "high", f"{tool}: existing file could not be backed up before overwriting.", r), overwrite=True))
+                losses = tuple(found_losses)
+                if losses:
+                    backup_state = "planned"
+            inspection = Inspection(
+                paths=tuple(dict.fromkeys(inspected_paths)),
+                git=tuple(dict.fromkeys(git_checks)),
+                backup=backup_state,
+            )
+            dec = enrich_decision(dec, inspection)
+            if sink is not None:
+                sink.append(Verdict(dec, losses=losses, writes=resolved, inspection=inspection))
+        else:
+            dec = enrich_decision(dec)
+        return dec
 
     if name in _SEARCH_TOOLS:
         path = data.get("path") or start
         if not isinstance(path, str):
-            return deny("hook.invalid_payload", "high", f"{tool}: path must be a string.")
+            return enrich_decision(deny("hook.invalid_payload", "high", f"{tool}: path must be a string."))
         dec = evaluate_file_access(path, operation="read", workspace=boundary, policy=policy, cwd=start)
         if dec.action == "deny":
             return dec
+        root = os.path.realpath(os.path.join(start, path))
+        search_inspection = Inspection()
+        if name != "glob" and dec.action == "allow" and not policy.strict and not in_scope(root, os.path.realpath(boundary), policy) and os.path.isdir(root):
+            secret = find_sensitive_in_tree(root, os.path.realpath(boundary), policy)
+            if secret:
+                search_inspection = Inspection(paths=(root, secret))
+                dec = ask("path.sensitive_in_tree", "high", f"{tool} would search a sensitive file or a very large tree outside the workspace.", secret)
         for key in ("glob", "pattern") if name == "glob" else ("glob",):
             pattern = data.get(key)
             if isinstance(pattern, str) and pattern and not any(ord(c) < 32 for c in pattern):
@@ -74,7 +139,7 @@ def _decide(payload: dict[str, Any], workspace: str | None, policy: Policy) -> D
                     return hit
                 if hit.action == "ask" and pattern.startswith(("/", "~", "..")):
                     dec = hit if dec.action == "allow" else dec
-        return dec
+        return enrich_decision(dec, search_inspection)
 
     return allow("allow.unmonitored_tool", f"Tool {tool} is outside shell/file policy scope.")
 
@@ -87,11 +152,14 @@ def _glob_words(pattern: str) -> str:
 def _response(decision: Decision) -> dict[str, Any]:
     if decision.action == "allow":
         return {}
+    reason = f"[shellfence:{decision.rule_id}] {decision.reason}"
+    if decision.suggestion and decision.suggestion not in decision.reason:
+        reason = f"{reason} Safer alternative: {decision.suggestion}"
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": decision.action,
-            "permissionDecisionReason": f"[shellfence:{decision.rule_id}] {decision.reason}",
+            "permissionDecisionReason": reason,
         }
     }
 

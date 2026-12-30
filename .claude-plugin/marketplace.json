@@ -1,0 +1,13 @@
+{
+  "name": "shellfence",
+  "owner": {
+    "name": "Batuhan Orhan"
+  },
+  "plugins": [
+    {
+      "name": "shellfence",
+      "source": "./",
+      "description": "Safety check for agent commands: few questions, backups before deleting, approvals that last."
+    }
+  ]
+}

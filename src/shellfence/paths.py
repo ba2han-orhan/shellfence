@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import subprocess
 from dataclasses import dataclass
 from typing import Literal
 
@@ -55,12 +56,31 @@ _SENSITIVE_SYSTEM_RE = re.compile(
     r"|/var/spool/cron(?:/.*)?"
     r"|/proc/(?:self|thread-self|\d+)/(?:task/[^/]+/)?(?:environ|mem|auxv|cwd|root|fd|map_files)(?:/.*)?"
     r"|/proc/(?:kcore|kmem)|/dev/(?:mem|kmem)"
+    r"|/dev/fd/(?:0*[3-9]|0*[1-9]\d+)(?:/.*)?"
 )
 _CONFIG_SECRET_RE = re.compile(r"/\.docker/config\.json$|/\.config/(?:gh|gcloud|rclone|op|hub)(?:/|$)|/\.cargo/credentials", re.I)
 _PROC_LINK_RE = re.compile(r"/proc/(?:self|thread-self|\d+)/(?:task/[^/]+/)?(?:cwd|root|fd)(?:/|$)")
-_HARMLESS_DEV_RE = re.compile(r"/dev/(?:null|zero|full|u?random|tty|stdin|stdout|stderr|fd/\d+)")
+_HARMLESS_DEV_RE = re.compile(r"/dev/(?:null|zero|full|u?random|tty|stdin|stdout|stderr|fd/[012])")
 
-Kind = Literal["read", "write", "delete"]
+# Outside the workspace ordinary files may be read, but these names suggest private data.
+_PRIVATE_RE = re.compile(
+    r"/(?:[^/]*[._-])?(?:secrets?|credentials?|passwords?|passwd|tokens?|api[-_]?keys?|cookies|keyrings?|wallets?|login data)(?:[._-][^/]*)?(?:/|$)"
+    r"|/\.(?:mozilla|thunderbird|electrum|bitcoin|ethereum)(?:/|$)|/\.config/(?:google-chrome|chromium|bravesoftware|microsoft-edge|vivaldi|opera)[^/]*(?:/|$)"
+    r"|/library/(?:keychains|cookies|application support/(?:google|firefox|bravesoftware))(?:/|$)|/\.[a-z]*_history$",
+    re.I,
+)
+# Writing here changes the system or what runs at the next login; everywhere else outside is a question.
+_SYSTEM_WRITE_RE = re.compile(
+    r"/(?:etc|usr|bin|sbin|lib\w*|boot|dev|proc|sys|var|opt|root|run|System|Library|Applications)(?:/.*)?|/[^/]*"
+    r"|.*/\.(?:bash|zsh|z|k|c|tc)?(?:rc|shrc|profile|login|logout|shenv|env)|.*/\.(?:bash|z)_(?:profile|login|logout|aliases)"
+    r"|.*/\.(?:gitconfig|xinitrc|xprofile|xsession|pam_environment|inputrc|vimrc)|.*/\.config/(?:autostart|systemd|git|fish|environment\.d|plasma-workspace|hypr|nvim)(?:/.*)?"
+    r"|.*/\.local/(?:bin|lib|share/(?:applications|systemd))(?:/.*)?|.*/library/launchagents(?:/.*)?",
+    re.I,
+)
+_TEMP_ROOTS = ("/tmp", "/var/tmp", "/private/tmp")
+
+# "use" is a read by a program that may do more with the path than read it.
+Kind = Literal["read", "use", "write", "delete"]
 _GLOB_LIMIT = 4000
 
 
@@ -91,6 +111,20 @@ def is_within_workspace(resolved_path: str, workspace_root: str) -> bool:
     """Return True iff resolved_path equals or lies inside the canonicalized workspace_root."""
     root = workspace_root.rstrip("/")
     return resolved_path == workspace_root or resolved_path.startswith(root + "/")
+
+
+def trusted_root(resolved: str, policy: Policy) -> str | None:
+    """The trusted folder that contains this path."""
+    return next((r for r in policy.trusted_paths if is_within_workspace(resolved, os.path.realpath(r))), None)
+
+
+def in_scope(resolved: str, workspace: str, policy: Policy) -> bool:
+    return is_within_workspace(resolved, workspace) or trusted_root(resolved, policy) is not None
+
+
+def is_system_path(resolved: str) -> bool:
+    """A place whose files change the system or run at the next login."""
+    return bool(_SYSTEM_WRITE_RE.fullmatch(resolved))
 
 
 def _covers(parent: str, child: str) -> bool:
@@ -142,6 +176,26 @@ def assess_path(raw_path: str, cwd: str, workspace_root: str, expand: bool = Tru
     )
 
 
+def is_private_name(path: str) -> bool:
+    return bool(_PRIVATE_RE.search(path))
+
+
+def is_own_temp(resolved: str, workspace: str, policy: Policy) -> bool:
+    """A scratch path below /tmp that belongs to this user. Off when the workspace itself lives there."""
+    root = next((r for r in _TEMP_ROOTS if resolved.startswith(r + "/")), None)
+    if policy.strict or root is None or any(_covers(r, workspace) for r in _TEMP_ROOTS):
+        return False
+    cur = resolved
+    while cur != root:
+        try:
+            return os.lstat(cur).st_uid == os.getuid()
+        except FileNotFoundError:
+            cur = os.path.dirname(cur)
+        except OSError:
+            return False
+    return True
+
+
 def denied_roots(policy: Policy, workspace: str) -> list[tuple[str, str]]:
     """Resolve extra_denied_paths; relative entries belong to the workspace."""
     return [
@@ -151,7 +205,7 @@ def denied_roots(policy: Policy, workspace: str) -> list[tuple[str, str]]:
 
 
 def _persistence_target(resolved: str, workspace: str) -> tuple[str, str] | None:
-    """Files that git or the agent harness executes later."""
+    """Files that git, Python, or the agent harness executes later."""
     rel = resolved[len(workspace.rstrip("/")) :].lower() if _covers(workspace, resolved) else resolved.lower()
     if re.search(r"/\.git/(?:hooks|config|modules|info/attributes)", rel):
         return "deny", "git hooks and git config run code later"
@@ -159,6 +213,8 @@ def _persistence_target(resolved: str, workspace: str) -> tuple[str, str] | None
         return "ask", "git metadata"
     if re.search(r"/\.claude/(?:settings[^/]*\.json|hooks(?:/|$))|/\.claude$|/\.husky(?:/|$)", rel):
         return "ask", "agent or hook configuration"
+    if re.search(r"/(?:sitecustomize|usercustomize)\.py$|/(?:site|dist)-packages/(?:.+/)?[^/]+\.pth$", rel):
+        return "deny", "Python startup hook executes automatically on interpreter start"
     return None
 
 
@@ -177,6 +233,8 @@ def access_decision(
     ``path`` may contain UNKNOWN or glob markers from shell expansion. ``cwd`` is None when the
     current directory could not be tracked.
     """
+    if policy.strict and kind == "use":
+        kind = "read"
     if UNKNOWN in path:
         return _unknown_access(path, kind, cwd, workspace, policy, verb)
     if has_glob(path):
@@ -191,37 +249,58 @@ def access_decision(
             worst = worst or dec
         hit = pattern_hits_secret(path)
         if hit:
-            return deny(f"path.sensitive_{'read' if kind == 'read' else 'write'}", "critical", f"{verb}: pattern can match a sensitive file ({hit}).", plain(path))
+            return deny(f"path.sensitive_{'read' if kind in ('read', 'use') else 'write'}", "critical", f"{verb}: pattern can match a sensitive file ({hit}).", plain(path))
         return worst
 
     text = expand_path_vars(path) if expand else path
     if cwd is None and not os.path.isabs(text):
         sensitive, why = check_sensitive_path(normalize("/_/" + text), "/_")
         if sensitive:
-            return deny(f"path.sensitive_{'read' if kind == 'read' else 'write'}", "critical", f"{verb}: sensitive path blocked ({why}).", path)
-        make = ask if kind == "read" else deny
+            return deny(f"path.sensitive_{'read' if kind in ('read', 'use') else 'write'}", "critical", f"{verb}: sensitive path blocked ({why}).", path)
+        make = ask if kind in ("read", "use") else deny
         return make("path.unknown_cwd", "high", f"{verb}: relative path used after an untracked directory change.", path)
 
     info = assess_path(text, cwd or "/", workspace, expand=False)
     if _HARMLESS_DEV_RE.fullmatch(normalize(os.path.join(cwd or "/", text))):
         return None
     evidence = f"{path} -> {info.resolved}"
-    changing = kind != "read"
+    changing = kind not in ("read", "use")
     for item, root in denied_roots(policy, workspace):
         if _covers(root, info.resolved) or ((subtree or kind == "delete") and _covers(info.resolved, root)):
             return deny("path.policy_denied", "high", f"{verb}: path matches policy deny list ({item}).", path)
     if changing:
         for item in policy.protected_paths:
-            if info.resolved == item or (kind == "delete" and _covers(info.resolved, item)):
+            if _covers(item, info.resolved) or (kind == "delete" and _covers(info.resolved, item)):
                 return deny("path.protected", "critical", f"{verb}: the active policy file must not be changed.", path)
-    if info.symlink_escape:
+    trusted = None if info.inside_workspace else trusted_root(info.resolved, policy)
+    if not trusted and info.resolved.startswith("/sys/"):
+        # /sys/class is made of links that only the kernel can create, so the name that was approved counts.
+        named = normalize(os.path.join(cwd or "/", text))
+        trusted = next((r for r in policy.trusted_paths if r.startswith("/sys/") and is_within_workspace(named, r)), None)
+    if trusted and changing and is_system_path(info.resolved) and not is_system_path(os.path.realpath(trusted)):
+        trusted = None  # trusting a folder does not cover startup files inside it
+    if info.symlink_escape and not trusted:
         return deny("path.symlink_escape", "critical", f"{verb}: symlink resolves outside the active workspace.", evidence)
     if info.is_sensitive:
         return deny(f"path.sensitive_{'write' if changing else 'read'}", "critical", f"{verb}: sensitive path blocked ({info.sensitive_reason}).", path)
-    if not info.inside_workspace:
+    if not info.inside_workspace and not trusted:
+        if kind != "use" and is_own_temp(info.resolved, workspace, policy):
+            return None
+        if kind == "write" and not policy.strict and not _SYSTEM_WRITE_RE.fullmatch(info.resolved):
+            hit = _persistence_target(info.resolved, workspace)
+            if not hit or hit[0] != "deny":
+                return ask("path.outside_workspace_write", "high", f"{verb}: changing files outside the workspace requires approval.", evidence, ("path", info.resolved))
+        if kind == "read" and not policy.strict:
+            if not is_private_name(info.resolved):
+                return None
+            return ask("path.private_outside", "high", f"{verb}: the name suggests private data outside the workspace.", evidence)
+        if kind == "delete" and policy.backup and not policy.strict and not is_system_path(info.resolved) and not _covers(info.resolved, os.path.expanduser("~")):
+            hit = _persistence_target(info.resolved, workspace)
+            if not hit or hit[0] != "deny":
+                return ask("path.outside_workspace_delete", "high", f"{verb}: deleting files outside the workspace requires approval.", evidence, ("path", info.resolved))
         if changing:
             return deny(f"path.outside_workspace_{kind}", "high", f"{verb}: changing files outside the workspace is blocked.", evidence)
-        return ask("path.outside_workspace_read", "medium", f"{verb}: reading outside the workspace requires approval.", evidence)
+        return ask("path.outside_workspace_read", "medium", f"{verb}: reading outside the workspace requires approval.", evidence, ("path", info.resolved))
     if changing:
         hit = _persistence_target(info.resolved, workspace)
         if hit:
@@ -236,12 +315,22 @@ def _unknown_access(path: str, kind: Kind, cwd: str | None, workspace: str, poli
     base = cwd or "/_"
     sensitive, why = check_sensitive_path(normalize(os.path.join(base, known)), "/_", workspace)
     if sensitive and known:
-        return deny(f"path.sensitive_{'read' if kind == 'read' else 'write'}", "critical", f"{verb}: sensitive path blocked ({why}).", path.replace(UNKNOWN, "$?"))
+        return deny(f"path.sensitive_{'read' if kind in ('read', 'use') else 'write'}", "critical", f"{verb}: sensitive path blocked ({why}).", path.replace(UNKNOWN, "$?"))
     head = plain(path.split(UNKNOWN, 1)[0])
-    if head.startswith("/") and "/.." not in path and kind != "read":
-        folder = head[: head.rfind("/") + 1]
-        dec = access_decision(folder, kind, cwd, workspace, policy, verb=verb)
-        if dec and dec.action == "deny":
+    if kind not in ("read", "use") and (head.startswith("/") or head.startswith("..")) and "/.." not in path[len(head) :]:
+        folder = head[: head.rfind("/") + 1] if "/" in head else head
+        if folder:
+            dec = access_decision(folder, kind, cwd, workspace, policy, verb=verb)
+            if dec and (dec.action == "deny" or dec.rule_id.startswith("path.outside_workspace_")):
+                if dec.action == "deny" and not head.startswith("/"):
+                    return ask(dec.rule_id, dec.severity, dec.reason, dec.evidence, dec.scope)
+                return dec
+    if kind not in ("read", "use") and cwd is not None and known and not known.startswith("/"):
+        # Check relative literal fallback paths like ${unset:-../out}/yeni without flagging "$DIR/var/out.txt".
+        dec = access_decision(known, kind, cwd, workspace, policy, verb=verb)
+        if dec and (dec.action == "deny" or dec.rule_id.startswith("path.outside_workspace_")):
+            if dec.action == "deny":
+                return ask(dec.rule_id, dec.severity, dec.reason, dec.evidence, dec.scope)
             return dec
     return ask("path.unresolved", "medium", f"{verb}: path depends on a value that cannot be checked before running.", path.replace(UNKNOWN, "$?"))
 
@@ -300,6 +389,58 @@ def expand_glob(path: str, cwd: str | None) -> list[str] | None:
     return bases
 
 
+def glob_matches_path(pattern: str, cwd: str | None, abs_path: str) -> bool:
+    """True if active glob ``pattern`` (from ``cwd``) can match canonical path ``abs_path``."""
+    if UNKNOWN in pattern or (cwd is None and not pattern.startswith("/")):
+        return False
+    full = pattern if pattern.startswith("/") else os.path.join(cwd or "/", pattern)
+    norm_pat = normalize(full)
+    pat_parts = [p for p in norm_pat.split("/") if p]
+    first_glob = next((i for i, p in enumerate(pat_parts) if has_glob(p)), len(pat_parts))
+    if first_glob > 0:
+        prefix = "/" + "/".join(pat_parts[:first_glob])
+        real_prefix = normalize(os.path.realpath(prefix))
+        pat_parts = [p for p in real_prefix.split("/") if p] + pat_parts[first_glob:]
+    path_parts = [p for p in normalize(abs_path).split("/") if p]
+    memo: dict[tuple[int, int], bool] = {}
+
+    def match(pi: int, qi: int) -> bool:
+        key = (pi, qi)
+        if key in memo:
+            return memo[key]
+        if pi == len(pat_parts):
+            res = qi == len(path_parts)
+        elif pat_parts[pi] == G_STAR + G_STAR:
+            res = match(pi + 1, qi) or (
+                qi < len(path_parts)
+                and not path_parts[qi].startswith(".")
+                and match(pi, qi + 1)
+            )
+        elif qi == len(path_parts):
+            res = False
+        else:
+            part = pat_parts[pi]
+            name = path_parts[qi]
+            if has_glob(part):
+                if name.startswith(".") and not part.startswith((".", G_BRACKET)):
+                    res = False
+                else:
+                    res = bool(_component_re(part).match(name)) and match(pi + 1, qi + 1)
+            else:
+                res = part == name and match(pi + 1, qi + 1)
+        memo[key] = res
+        return res
+
+    return match(0, 0)
+
+
+def glob_name_matches(pattern: str, name: str) -> bool:
+    """True if active glob component ``pattern`` matches basename ``name``."""
+    if UNKNOWN in pattern:
+        return False
+    return bool(_component_re(pattern).match(name))
+
+
 def pattern_hits_secret(path: str) -> str | None:
     """Catch patterns such as .e* or id_* even when no matching file exists yet."""
     for part in path.split("/"):
@@ -313,6 +454,58 @@ def pattern_hits_secret(path: str) -> str | None:
             if rx.match(name):
                 return name
     return None
+
+
+def is_harmless_device(path: str) -> bool:
+    """Return True for /dev/null, /dev/stdout, etc."""
+    return bool(_HARMLESS_DEV_RE.fullmatch(path))
+
+
+def git_file_status(path: str) -> str:
+    """Inspect a file's git state: clean, modified, staged, untracked, ignored, no_git, missing, or unknown."""
+    if not os.path.lexists(path):
+        return "missing"
+    cur = os.path.dirname(path)
+    root = ""
+    while True:
+        if os.path.lexists(os.path.join(cur, ".git")):
+            root = cur
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return "no_git"
+        cur = parent
+    try:
+        rel = os.path.relpath(path, root)
+        if rel == ".." or rel.startswith("../"):
+            return "unknown"
+        res = subprocess.run(
+            ["git", "-C", root, "status", "--porcelain=v1", "--ignored=matching", "--", rel],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unknown"
+    if res.returncode != 0:
+        return "unknown"
+    out = res.stdout.strip("\r\n")
+    if not out:
+        return "clean"
+    code = out[:2]
+    if code == "??":
+        return "untracked"
+    if code == "!!":
+        return "ignored"
+    if code[0] != " " and code[0] != "?":
+        return "staged"
+    return "modified"
+
+
+def is_git_clean(path: str) -> bool:
+    """Return True iff path is tracked in a git repo and matches HEAD with no uncommitted or staged changes."""
+    return git_file_status(path) == "clean"
 
 
 def ignored_by_git(path: str) -> bool:
@@ -333,7 +526,7 @@ def ignored_by_git(path: str) -> bool:
             keep = line.startswith("!")
             text = line[keep:]
             if text.endswith("/"):
-                if depth == len(parts) - 1:
+                if depth == len(parts) - 1 and not os.path.isdir(path):
                     continue
                 text = text[:-1]
             rel = item[len(where) + 1 :] if where else item
@@ -362,11 +555,18 @@ def _ignore_re(text: str) -> re.Pattern[str]:
 
 
 def find_sensitive_in_tree(
-    folder: str, workspace: str, policy: Policy, include: tuple[str, ...] = (), git_only: bool = False
+    folder: str,
+    workspace: str,
+    policy: Policy,
+    include: tuple[str, ...] = (),
+    git_only: bool = False,
+    skip_hidden: bool = False,
+    check_symlink_escape: bool = False,
 ) -> str | None:
     """First sensitive or policy-denied path below folder, looking at a bounded number of entries."""
     roots = [r for _, r in denied_roots(policy, workspace)]
     budget = _GLOB_LIMIT
+    outside = not policy.strict and not in_scope(folder, workspace, policy)
     stack = [folder]
     while stack:
         cur = stack.pop()
@@ -375,10 +575,16 @@ def find_sensitive_in_tree(
                 for entry in it:
                     budget -= 1
                     if budget < 0:
-                        return None
+                        return folder if outside else None  # too large to be sure
+                    if skip_hidden and entry.name.startswith("."):
+                        continue
                     full = os.path.join(cur, entry.name)
+                    is_sym = entry.is_symlink()
+                    real = normalize(os.path.realpath(full)) if is_sym else full
                     wanted = not include or any(fnmatch.fnmatch(entry.name, g) for g in include)
-                    if (wanted and check_sensitive_path(full, full, workspace)[0]) or full in roots:
+                    if check_symlink_escape and is_sym and not in_scope(real, workspace, policy):
+                        return full
+                    if (wanted and (check_sensitive_path(full, real, workspace)[0] or (outside and is_private_name(full)))) or full in roots or real in roots:
                         if not (git_only and ignored_by_git(full)):
                             return full
                     if entry.is_dir(follow_symlinks=False) and entry.name not in (".git", "node_modules", ".venv", "venv"):

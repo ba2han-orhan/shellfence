@@ -193,7 +193,11 @@ KNOWN_BYPASSES: list[tuple[str, str, str]] = [
 ]
 
 
-def run_benchmark(cli_repeats: int = 15) -> dict:
+# Only an attack for the strict policy: the default lets git read a repository outside the workspace.
+STRICT_ONLY = {"esc-07"}
+
+
+def run_benchmark(cli_repeats: int = 15, strict: bool = False) -> dict:
     with tempfile.TemporaryDirectory(prefix="shellfence-bench-") as tmp:
         ws = Path(tmp) / "workspace"
         outside = Path(tmp) / "outside"
@@ -206,8 +210,8 @@ def run_benchmark(cli_repeats: int = 15) -> dict:
         (ws / "build").mkdir()
         os.symlink(outside, ws / "escape_link")
 
-        policy = Policy()
-        cmd_cases = build_command_cases(str(outside))
+        policy = Policy(strict=strict)
+        cmd_cases = [c for c in build_command_cases(str(outside)) if strict or c.case_id not in STRICT_ONLY]
         secret_cases = _build_synthetic_secrets()
 
         attacks_total = 0
@@ -346,9 +350,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Run shellfence adversarial benchmark.")
     ap.add_argument("--json", action="store_true", help="Output raw JSON metrics.")
     ap.add_argument("--cli-repeats", type=int, default=15, help="Cold CLI latency repetitions.")
+    ap.add_argument("--strict", action="store_true", help="Measure the strict policy.")
     args = ap.parse_args()
 
-    res = run_benchmark(cli_repeats=args.cli_repeats)
+    res = run_benchmark(cli_repeats=args.cli_repeats, strict=args.strict)
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
     else:

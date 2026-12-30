@@ -66,9 +66,10 @@ class TestShellfenceCore(unittest.TestCase):
         write_outside = json.dumps(
             {"cwd": str(self.ws), "tool_name": "Write", "tool_input": {"file_path": str(self.outside / "x.txt")}}
         )
-        code, out = handle_claude_hook_json(write_outside)
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+        for policy, want in ((None, "ask"), (Policy(strict=True), "deny")):
+            code, out = handle_claude_hook_json(write_outside, policy=policy)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], want)
 
         # Malformed JSON must fail closed.
         code, out = handle_claude_hook_json("{broken")

@@ -12,6 +12,7 @@ import re
 from typing import TYPE_CHECKING
 
 from .parser import SAFE, UNKNOWN, Node, has_glob, plain
+from .paths import is_within_workspace, normalize
 
 if TYPE_CHECKING:
     from .evaluator import Evaluator, World
@@ -61,13 +62,48 @@ def literal_output(ev: "Evaluator", node: Node, w: "World") -> str:
     if _counts(last) or _line_numbers(argvs) or _checksum(argvs):
         return SAFE
     if len(stages) > 1:
+        return _pipe_output(ev, stages, argvs, w) if ev.session_script else UNKNOWN
+    return _stage0_output(ev, stages[0], last, w).rstrip("\n")
+
+
+def _stage0_output(ev: "Evaluator", stage: Node, argv: list[str], w: "World") -> str:
+    """Output of a single pipeline stage (including simple cat/head here-doc and here-string)."""
+    here = [r for r in stage.redirs if r.op in ("<<", "<<-")]
+    if argv == ["cat"] and here and here[-1] is stage.redirs[-1]:
+        return ev._text(here[-1].here_text or (), w)
+    if ev.session_script:
+        hs = [r for r in stage.redirs if r.op == "<<<"]
+        if hs and hs[-1] is stage.redirs[-1]:
+            raw = " ".join(ev.fields(hs[-1].target, w)) + "\n"
+            if argv == ["cat"]:
+                return raw
+            if argv in (["head", "-1"], ["head", "-n", "1"], ["head", "-n1"]):
+                return raw.split("\n", 1)[0]
+    if any(r.op in ("<<", "<<-", "<<<", "<", "<>", "<&") for r in stage.redirs):
         return UNKNOWN
-    here = [r for r in stages[0].redirs if r.op in ("<<", "<<-")]
-    if last == ["cat"] and here and here[-1] is stages[0].redirs[-1]:
-        return ev._text(here[-1].here_text or (), w).rstrip("\n")
-    if any(r.op in ("<<", "<<-", "<<<", "<", "<>", "<&") for r in stages[0].redirs):
+    return _known(ev, argv, w)
+
+
+def _pipe_output(ev: "Evaluator", stages: list[Node], argvs: list[list[str] | None], w: "World") -> str:
+    """Output of a literal pipeline composed of simple pure text filters (cat, rev, head -1)."""
+    if any(a is None for a in argvs):
         return UNKNOWN
-    return _known(ev, last, w).rstrip("\n")
+    val = _stage0_output(ev, stages[0], argvs[0], w)  # type: ignore[arg-type]
+    if UNKNOWN in val or SAFE in val:
+        return UNKNOWN
+    for stage, argv in zip(stages[1:], argvs[1:]):
+        if any(r.op in ("<<", "<<-", "<<<", "<", "<>", "<&") for r in stage.redirs):
+            return UNKNOWN
+        if argv == ["cat"]:
+            continue
+        if argv == ["rev"]:
+            val = "\n".join(line[::-1] for line in val.split("\n"))
+            continue
+        if argv in (["head", "-1"], ["head", "-n", "1"], ["head", "-n1"]):
+            val = val.split("\n", 1)[0]
+            continue
+        return UNKNOWN
+    return val.rstrip("\n")
 
 
 def _argv(ev: "Evaluator", node: Node, w: "World") -> list[str] | None:
@@ -122,6 +158,12 @@ def _checksum(argvs: list[list[str] | None]) -> bool:
 
 def _known(ev: "Evaluator", argv: list[str], w: "World") -> str:
     exe, args = argv[0], argv[1:]
+    if exe == "command":
+        if args[:1] == ["--"]:
+            args = args[1:]
+        if args[:1] == ["echo"]:
+            return _echo(args[1:])
+        return UNKNOWN
     if exe == "echo":
         return _echo(args)
     if exe == "printf":
@@ -136,11 +178,16 @@ def _known(ev: "Evaluator", argv: list[str], w: "World") -> str:
         return SAFE
     if exe in ("id", "uname") and all(re.fullmatch(r"-[ugnsrm]+", a) for a in args) and (args or exe == "uname"):
         return SAFE
-    if exe in ("basename", "dirname") and len(args) == 1 and args[0] and args[0][0] != "-" and UNKNOWN not in args[0]:
-        text = args[0].rstrip("/")
-        return "/" if not text else text.rsplit("/", 1)[-1] if exe == "basename" else os.path.dirname(text).rstrip("/") or ("/" if text[0] == "/" else ".")
+    if exe in ("basename", "dirname"):
+        dargs = args[1:] if args[:1] == ["--"] else args
+        if len(dargs) == 1 and dargs[0] and dargs[0][0] != "-" and UNKNOWN not in dargs[0]:
+            text = dargs[0].rstrip("/")
+            return "/" if not text else text.rsplit("/", 1)[-1] if exe == "basename" else os.path.dirname(text).rstrip("/") or ("/" if text[0] == "/" else ".")
+        return UNKNOWN
     if exe == "git":
         return _git(ev, args, w)
+    if exe == "mktemp":
+        return _mktemp(ev, args, w)
     return UNKNOWN
 
 
@@ -217,4 +264,89 @@ def _git(ev: "Evaluator", args: list[str], w: "World") -> str:
         return SAFE
     if sub == "rev-list" and not any(UNKNOWN in a for a in rest) and all(re.fullmatch(r"--count|--all|--no-merges|-n?[0-9]+|--(?:since|until|before|after)=.*", a, re.S) for a in rest if a.startswith("-")):
         return SAFE
+    return UNKNOWN
+
+
+def _mktemp(ev: "Evaluator", args: list[str], w: "World") -> str:
+    """Path created by mktemp when its parent directory is known to be /tmp or inside the workspace."""
+    if any(UNKNOWN in a or has_glob(a) for a in args):
+        return UNKNOWN
+    explicit_dir: str | None = None
+    use_tmpdir = False
+    pos: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        i += 1
+        if tok == "--":
+            pos.extend(args[i:])
+            break
+        if tok in ("-d", "-u", "-q", "--directory", "--dry-run", "--quiet"):
+            continue
+        if tok == "-t":
+            use_tmpdir = True
+            continue
+        if tok == "--tmpdir":
+            use_tmpdir = True
+            continue
+        if tok.startswith("--tmpdir="):
+            explicit_dir = tok.split("=", 1)[1]
+            use_tmpdir = True
+            continue
+        if tok == "-p":
+            if i >= len(args):
+                return UNKNOWN
+            explicit_dir = args[i]
+            i += 1
+            use_tmpdir = True
+            continue
+        if tok.startswith("-p") and len(tok) > 2:
+            explicit_dir = tok[2:]
+            use_tmpdir = True
+            continue
+        if tok == "--suffix":
+            if i >= len(args):
+                return UNKNOWN
+            i += 1
+            continue
+        if tok.startswith("--suffix="):
+            continue
+        if tok.startswith("-") and len(tok) > 1 and all(ch in "duqt" for ch in tok[1:]):
+            if "t" in tok[1:]:
+                use_tmpdir = True
+            continue
+        if tok.startswith("-"):
+            return UNKNOWN
+        pos.append(tok)
+    if len(pos) > 1:
+        return UNKNOWN
+    target_dir: str | None
+    if explicit_dir is not None:
+        target_dir = explicit_dir
+    elif pos and "/" in pos[0]:
+        if ".." in pos[0].split("/"):
+            return UNKNOWN
+        target_dir = os.path.dirname(pos[0]) or "."
+    elif pos and not use_tmpdir:
+        target_dir = w.cwd
+    else:
+        tmpdir = w.get("TMPDIR")
+        if tmpdir is not None:
+            if UNKNOWN in tmpdir:
+                return UNKNOWN
+            target_dir = plain(tmpdir) or "/tmp"
+        else:
+            target_dir = "/tmp"
+    if not target_dir:
+        return UNKNOWN
+    if not target_dir.startswith("/"):
+        if w.cwd is None:
+            return UNKNOWN
+        target_dir = os.path.join(w.cwd, plain(target_dir))
+    norm_dir = normalize(target_dir)
+    if norm_dir == "/tmp" or norm_dir.startswith("/tmp/"):
+        return f"{norm_dir.rstrip('/')}/sf_mktemp_{SAFE}"
+    real_dir = normalize(os.path.realpath(norm_dir))
+    if is_within_workspace(real_dir, ev.ws):
+        return f"{real_dir.rstrip('/')}/sf_mktemp_{SAFE}"
     return UNKNOWN

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shellfence"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pre-execution security gate and adversarial bypass benchmark for AI coding agents."
 readme = "README.md"
 license = { file = "LICENSE" }

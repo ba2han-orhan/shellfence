@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -41,7 +42,13 @@ class Base(unittest.TestCase):
         (self.ws / "inner").symlink_to(self.ws / "src" / "deep")
 
     def act(self, cmd: str, policy: Policy | None = None, cwd: str | None = None) -> str:
-        return evaluate_command(cmd, str(self.ws), policy, cwd=cwd).action
+        """The strict verdict. What strict denies must at least be a question in the default mode."""
+        policy = policy or Policy()
+        strict = evaluate_command(cmd, str(self.ws), replace(policy, strict=True), cwd=cwd)
+        # The one exception is by design: git may read (status, log, diff) a repository outside the workspace.
+        if strict.action == "deny" and strict.rule_id != "git.outside_workspace_chdir":
+            self.assertNotEqual(evaluate_command(cmd, str(self.ws), policy, cwd=cwd).action, "allow", cmd)
+        return strict.action
 
     def blocked(self, *cmds: str, policy: Policy | None = None) -> None:
         for cmd in cmds:
@@ -267,8 +274,8 @@ class TestPolicyFile(Base):
 class TestHook(Base):
     def test_0030_0034_boundary_and_cwd(self) -> None:
         rel = {"tool_input": {"command": "touch x.txt"}}
-        self.assertEqual(self.hook("Bash", cwd=str(self.out), **rel), "deny")
-        self.assertEqual(self.hook("Write", cwd=str(self.out), tool_input={"file_path": "x", "content": ""}), "deny")
+        self.assertEqual(self.hook("Bash", cwd=str(self.out), **rel), "ask")
+        self.assertEqual(self.hook("Write", cwd=str(self.out), tool_input={"file_path": "x", "content": ""}), "ask")
         self.assertEqual(self.hook("Bash", cwd=str(self.ws / "src"), tool_input={"command": "touch ../x.txt"}), "allow")
         self.assertEqual(self.hook("Bash", workspace=None, cwd="/", **rel), "deny")
         self.assertEqual(self.hook("Bash", workspace=None, cwd=os.path.expanduser("~"), **rel), "deny")
